@@ -656,6 +656,8 @@ class ChangeZipCodeTests(unittest.TestCase):
         self.assertEqual(s.zip_code, "10001")
         self.assertEqual([m for m, _ in http.calls], ["POST"] + ["GET"] * n + ["POST"])
         self.assertEqual(s.last_zip_error, "验证页显示的不是 90210")
+        # 回滚成功：Amazon 那边也回到了 10001，session 没问题，不用换
+        self.assertIs(s.zip_session_suspect, False)
 
     def test_verification_failure_reason_is_not_replaced_by_a_failed_rollback(self):
         """回滚失败时 last_zip_error 会变成回滚那次 POST 的回应 —— 那不是
@@ -666,18 +668,62 @@ class ChangeZipCodeTests(unittest.TestCase):
             rollback=Resp(503, "busy", url=AmazonSession.ZIP_CHANGE_URL))
         self.assertFalse(ok)
         self.assertEqual(s.last_zip_error, "验证页显示的不是 90210")
-        self.assertIs(s.zip_session_suspect, False)      # 503 不说明 cookie 有问题
 
-    def test_a_rollback_that_finds_the_cookies_dead_marks_the_session(self):
-        """回滚那次 POST 自己的结论另有去处：session 是否可疑，按它算。
-        切换的 POST 成功、验证没过、回滚时接口回了 200 + 空正文 ⇒ cookie 已失效。"""
+    def test_a_rollback_that_did_not_succeed_makes_the_session_suspect(self):
+        """切换的 POST 被 Amazon 接受、验证没过、往回改的那次 POST 又没成功 ——
+        不论它是怎么没成功的，session 都得换。
+
+        这时内存里已经改回 10001，Amazon 那边却可能停在 90210：留着它，后面
+        10001 的任务不需要切换、直接抓页，交上去的是 90210 的数据。
+        （单看那次 POST，503 / 网络异常本来不算 session 的问题 —— 见上面
+        SetZipCodeTests；这里换的理由不是 cookie，是两边的邮编对不上了。）"""
+        class Boom:
+            pass
+
         n = session_mod._ZIP_VERIFY_ATTEMPTS
-        s, ok, _ = self._switch_with_verify(
-            gets=[home_page("10001") for _ in range(n)],
-            rollback=Resp(200, "", url=AmazonSession.ZIP_CHANGE_URL))
-        self.assertFalse(ok)
-        self.assertEqual(s.last_zip_error, "验证页显示的不是 90210")
-        self.assertIs(s.zip_session_suspect, True)
+        rollbacks = (
+            Resp(503, "busy", url=AmazonSession.ZIP_CHANGE_URL),
+            Resp(429, "slow down", url=AmazonSession.ZIP_CHANGE_URL),
+            Resp(200, "", url=AmazonSession.ZIP_CHANGE_URL),
+            Resp(200, json.dumps({"isValidAddress": 0}), url=AmazonSession.ZIP_CHANGE_URL),
+            Boom,
+        )
+        for rollback in rollbacks:
+            if rollback is Boom:
+                async def no_sleep(*_a, **_k):
+                    return None
+
+                class Http(FakeHttp):
+                    async def post(self_, url, **kw):
+                        if any(m == "GET" for m, _ in self_.calls):     # 验证之后的那次 = 回滚
+                            self_.calls.append(("POST", url))
+                            raise ConnectionError("reset by peer")
+                        return await super().post(url, **kw)
+
+                http = Http(gets=[home_page("10001") for _ in range(n)], posts=[zip_ok()])
+                s = ready_session(http, zip_code="10001")
+                with mock.patch.object(session_mod.asyncio, "sleep", no_sleep):
+                    ok = run(s.change_zip_code("90210", verify=True))
+                label = "exception"
+            else:
+                s, ok, http = self._switch_with_verify(
+                    gets=[home_page("10001") for _ in range(n)], rollback=rollback)
+                label = (rollback.status_code, rollback.text[:20])
+            self.assertFalse(ok, label)
+            self.assertEqual(s.zip_code, "10001", label)
+            self.assertEqual([m for m, _ in http.calls], ["POST"] + ["GET"] * n + ["POST"], label)
+            self.assertEqual(s.last_zip_error, "验证页显示的不是 90210", label)
+            self.assertIs(s.zip_session_suspect, True, label)
+
+    def test_a_switch_refused_before_any_verification_is_not_suspect(self):
+        """对照：切换的 POST 自己就被 503 回绝 —— Amazon 那边没动过，没有回滚，
+        session 还停在原来的邮编上，不换。"""
+        http = FakeHttp(posts=[Resp(503, "busy", url=AmazonSession.ZIP_CHANGE_URL)])
+        s = ready_session(http, zip_code="10001")
+        self.assertFalse(run(s.change_zip_code("90210", verify=True)))
+        self.assertEqual(s.zip_code, "10001")
+        self.assertEqual([m for m, _ in http.calls], ["POST"])
+        self.assertIs(s.zip_session_suspect, False)
 
     def test_a_challenged_verification_page_is_the_reported_reason(self):
         n = session_mod._ZIP_VERIFY_ATTEMPTS

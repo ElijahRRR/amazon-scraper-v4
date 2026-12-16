@@ -1347,9 +1347,9 @@ class Worker:
     def _not_ready_failure(self, slot, prev_type: str, prev_detail: str):
         """session 没建起来时，这次失败该怎么记 → ``(error_type, error_detail, 原因)``。
 
-        以前这条路不改失败原因，三次都没建起来的任务最后以初始值 `network` +
-        空详情收场 —— 看起来像网络抖动，实际多半是首页被质询或邮编设不上。
-        如实标成 session 未就绪，并带上建 session 时记下的原因。
+        以前商品任务这条路不改失败原因，三次都没建起来的任务最后以初始值
+        `network` + 空详情收场 —— 看起来像网络抖动，实际多半是首页被质询或邮编
+        设不上。如实标成 session 未就绪，并带上建 session 时记下的原因。
 
         例外：worker 关停途中建不了 session，那不是这个任务的失败原因。
         前面的尝试已经留下了真实的失败（标题为空 / 被封 …）就原样保留，
@@ -1386,8 +1386,9 @@ class Worker:
             seen_key = (asin, zip_code or "")
             if seen_key in self._unparsed_dump_seen:
                 return
-            # 先占位再写文件（写文件会让出协程），写失败了再撤掉。
-            # 集合里留下的都是写成功的，所以它不会超过上限那么大。
+            # 先占位再写文件（写文件会让出协程，同一个键的另一个协程这时进来
+            # 就该看到「已经有人在存了」），写失败了再撤掉。
+            # 集合里最后留下的只有写成功的，和已存的张数一样多，受同一个上限约束。
             self._unparsed_dump_seen.add(seen_key)
         try:
             os.makedirs(self._degraded_dump_dir, exist_ok=True)
@@ -1550,10 +1551,13 @@ class Worker:
                     # 任务或者 worker 重启。
                     # （「200 空正文」以前被当成切换成功，靠后面「商品页邮编未生效 →
                     # 重发 → 第 3 次冷轮换」自愈；现在在这里就判了失败，轮换也得跟过来。）
-                    # 其余失败（非 200、网络异常、Amazon 明确拒绝该邮编）都不换，和以前
-                    # 一样：那不是 cookie 的问题，session 还能照常采当前邮编的商品；
-                    # 而 rotate() 是先关旧的再建新的，建新的也要过同一个接口 ——
-                    # 接口这会儿不通的话，换掉只会让这个槽位连同邮编的任务也做不了。
+                    # 切换请求的其余失败（非 200、网络异常、Amazon 明确拒绝该邮编）都
+                    # 不换，和以前一样：那不是 cookie 的问题，session 还停在原来的邮编、
+                    # 能照常采那个邮编的商品；而 rotate() 是先关旧的再建新的，建新的也要
+                    # 过同一个接口 —— 接口这会儿不通的话，换掉只会让这个槽位连同邮编的
+                    # 任务也做不了。
+                    # 还有一种要换：standalone 模式下切换被接受、验证没过、往回改又没
+                    # 成功 —— session 停在哪个邮编已经说不清（AmazonSession 会置同一个标记）。
                     if getattr(session, "zip_session_suspect", False):
                         await slot.rotate(reason="邮编切换失败")
                     attempt = max_retries  # 直接放弃，避免本地卡死

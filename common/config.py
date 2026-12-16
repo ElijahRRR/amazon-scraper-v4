@@ -127,7 +127,7 @@ DELIVERY_RETRY_MAX = int(os.environ.get("DELIVERY_RETRY_MAX", "2"))
 #   2. 解析不出标题、又不是任何已知拦截页的页面                文件名以 _notitle 结尾
 #   3. 有标题但价格 / 库存 / 品牌全部缺失的页面                文件名以 _nocore 结尾
 # 后两种对同一个 ASIN + 邮编只存第一张（任务失败后被重新派发也不再存）。
-# 三种共用 DEGRADED_DUMP_MAX 这一个上限（防塞满磁盘；计数和去重都随 worker 重启清零）。
+# 三种共用 DEGRADED_DUMP_MAX 这一个上限（防塞满磁盘；计数和去重都随 worker 进程重启清零）。
 DUMP_DEGRADED_HTML = os.environ.get("DUMP_DEGRADED_HTML", "0") == "1"
 DEGRADED_DUMP_MAX = int(os.environ.get("DEGRADED_DUMP_MAX", "300"))
 

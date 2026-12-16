@@ -71,9 +71,12 @@ class AmazonSession:
         # 分不清是代理不通、首页被质询还是邮编设不上。
         self.last_init_error: str = ""
         self.last_zip_error: str = ""
-        # 最近一次邮编 POST 的失败，是否说明**这个 session 本身**不能用了：
-        # 接口回了 200，却不是对这个邮编的裁决（正文不是 JSON —— cookie 失效时
-        # 就是 200 + 空正文）。调用方据此决定要不要换 session。
+        # 最近一次切邮编失败，是否说明**这个 session 本身**不能再用了。
+        # 调用方据此决定要不要换 session。两种情况算：
+        #   · 接口回了 200，却不是对这个邮编的裁决（正文不是 JSON 对象 ——
+        #     cookie 失效时就是 200 + 空正文）；
+        #   · 带验证的切换没通过验证，往回改邮编的那次 POST 又没成功（不论原因）：
+        #     Amazon 那边停在哪个邮编已经说不清了（见 change_zip_code）。
         # 其余失败都不算：
         #   · 非 200（503 / 429 / WAF 202）—— 那是这一次请求、这一个出口 IP 被拒，
         #     隧道代理下一个请求就换 IP 了，说明不了 cookie 有没有问题；
@@ -359,11 +362,19 @@ class AmazonSession:
                 # （答案是验证没通过），所以先存下来，回滚完再放回去。
                 why = self.last_zip_error or "验证未通过"
                 self.zip_code = old_zip
+                rolled_back = False
                 try:
-                    await self._set_zip_code()
+                    rolled_back = await self._set_zip_code()
                 except Exception:
                     pass
                 self.last_zip_error = why
+                if not rolled_back:
+                    # 回滚没成功（503、网络异常、空正文 …… 不论哪种）：切换的 POST 是
+                    # 被 Amazon 接受了的，内存里却已经改回旧邮编，两边对不上了。
+                    # 留着这个 session，后面「旧邮编」的任务不需要切换、直接抓页，
+                    # 而这种模式下抓到的页面不会因为邮编对不上被拦下 —— 另一个
+                    # 邮编的数据会被当成功交上去。标成可疑，让调用方换掉它。
+                    self.zip_session_suspect = True
                 return False
         logger.info(f"📍 邮编切换成功: {old_zip} → {new_zip}")
         return True

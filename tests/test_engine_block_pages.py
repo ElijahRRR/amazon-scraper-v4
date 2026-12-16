@@ -355,6 +355,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             def enable(w):
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = os.path.join(d, "dump")
             _, sess, _, _, _ = drive([Resp(200, html)], worker_hook=enable)
             files = os.listdir(os.path.join(d, "dump"))
@@ -382,6 +383,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             def enable(w):
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = os.path.join(d, "dump")
             _, sess, _, _, submitted = drive(
                 [Resp(200, html, url=url)], asin=BOOK_ASIN, worker_hook=enable)
@@ -404,6 +406,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
                 w._result_queue = asyncio.Queue()
                 w._rate_limiter = None
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = d
                 fetches = 0
                 with mock.patch.object(eng.asyncio, "sleep", _no_sleep):
@@ -437,6 +440,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
                 w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
                            enable_screenshot=False)
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = os.path.join(blocker, "dump")     # 建不出来
                 await w._dump_degraded_html(ASIN, "10001", "<html>1</html>", kind="notitle")
                 seen_after_failure = set(w._unparsed_dump_seen)
@@ -450,6 +454,24 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(names), 1, names)
             self.assertTrue(names[0].endswith("_0_nocore.html"), names)
             self.assertEqual(w._unparsed_dump_seen, {(ASIN, "10001")})
+
+    def test_concurrent_dumps_of_the_same_page_write_one_file(self):
+        """两批任务里有同一个 ASIN + 邮编、同时在跑：占位在写文件之前，
+        所以只有一个写得进去（先写后占位的话，几个协程都会各写一张）。"""
+        with tempfile.TemporaryDirectory() as d:
+            async def go():
+                w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
+                           enable_screenshot=False)
+                w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
+                w._degraded_dump_dir = d
+                await asyncio.gather(*[
+                    w._dump_degraded_html(ASIN, "10001", "<html/>", kind="notitle")
+                    for _ in range(4)])
+                return w
+            w = run(go())
+            self.assertEqual(len(os.listdir(d)), 1)
+            self.assertEqual(w._degraded_dump_count, 1)
 
     def test_the_cap_still_applies_and_capped_pages_are_not_remembered(self):
         with tempfile.TemporaryDirectory() as d:
@@ -478,6 +500,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
                 w._result_queue = asyncio.Queue()
                 w._rate_limiter = None
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = d
                 outs = []
                 with mock.patch.object(eng.asyncio, "sleep", _no_sleep):
@@ -502,6 +525,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
                 w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
                            enable_screenshot=False)
                 w._dump_degraded = True
+                w._degraded_dump_max = 300      # 不随环境里的 DEGRADED_DUMP_MAX 变
                 w._degraded_dump_dir = d
                 await w._dump_degraded_html(ASIN, "10001", "<html>x</html>")
                 await w._dump_degraded_html(ASIN, None, "<html>y</html>", kind="notitle")
@@ -601,7 +625,7 @@ class ZipSwitchFailedTests(unittest.TestCase):
         return run(go())
 
     def test_a_suspect_session_is_rotated_out(self):
-        """POST 有回应、却不是对邮编的裁决 ⇒ 这个 session 不能用了，换掉。
+        """session 说自己不能用了（接口回了 200 却没给裁决 = cookie 失效）⇒ 换掉。
         任务本身照旧直接放弃（不抓页、不本地重试）。"""
         sess, p = self._drive("POST HTTP 200 len=0 非JSON", suspect=True)
         self.assertEqual(self.slot.rotations, ["邮编切换失败"])
@@ -718,10 +742,11 @@ class _Http:
     GET 只有 standalone 模式的邮编验证会用到，回一张显示 session 当前邮编的首页
     （即「POST 被接受的邮编总会生效」）。"""
 
-    def __init__(self, posts, owner=None):
+    def __init__(self, posts, owner=None, home_zip=None):
         self._posts = list(posts)
         self._last = self._posts[-1] if self._posts else None
         self._owner = owner
+        self._home_zip = home_zip       # 给了就一直显示它（切换没有反映到页面上）
         self.posts = 0
         self.gets = 0
         self.closed = False
@@ -735,7 +760,7 @@ class _Http:
 
     async def get(self, url, **kw):
         self.gets += 1
-        return Resp(200, PRODUCT_HTML % {"zip": self._owner.zip_code},
+        return Resp(200, PRODUCT_HTML % {"zip": self._home_zip or self._owner.zip_code},
                     url="https://www.amazon.com/")
 
     async def close(self):
@@ -763,7 +788,8 @@ if _HAVE_CURL:
             if why:
                 self.last_init_error = why
                 return False
-            self._session = _Http(self.plan.get("posts", []), owner=self)
+            self._session = _Http(self.plan.get("posts", []), owner=self,
+                                  home_zip=self.plan.get("home_zip"))
             self._initialized = True
             return True
 
@@ -1056,6 +1082,51 @@ class RealSlotTests(unittest.TestCase):
         self.assertEqual(second.zip_code, "90210")
         self.assertEqual(second.fetches, 2)
         return second
+
+    # ── standalone：切换被接受、验证没过、往回改又没成功 ──
+    def test_a_failed_rollback_gets_the_session_replaced(self):
+        """ZIP_VERIFY_MODE=standalone。session 在 10001，任务要 90210：切换的 POST
+        被接受，验证页却一直显示 10001，于是往回改 —— 这次 POST 被 503 回绝。
+
+        内存里是 10001，Amazon 那边可能是 90210。不换的话，后面 10001 的任务
+        不需要切换、直接抓页，这种模式下又不按页面上的邮编拦结果，交上去的就是
+        另一个邮编的数据。所以这个 session 要换掉，后面的任务在新 session 上做。"""
+        ok_json = _zip_answer('{"isValidAddress": 1}')
+        good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
+        plans = [
+            {"posts": [ok_json, Resp(503, "busy", url=ZIP_URL)], "home_zip": "10001",
+             "pages": [good]},
+            {"posts": [ok_json], "pages": [good]},
+        ]
+        with mock.patch.object(config, "ZIP_VERIFY_MODE", "standalone"):
+            w, slot, outs, submitted = self._run(
+                plans, [_task(1, "90210"), _task(2, "10001"), _task(3, "10001")])
+        first, second = BuiltSession.built
+        self.assertEqual(first.fetches, 0)                       # 没在说不清的 session 上抓页
+        self.assertIs(slot.session, second)
+        self.assertEqual(submitted[0]["error_type"], error_types.ZIP_SWITCH_FAILED)
+        self.assertEqual(submitted[0]["error_detail"],
+                         "current=10001 target=90210 | 验证页显示的不是 90210")
+        self.assertEqual([o[:2] for o in outs[1:]], [(True, False), (True, False)])
+        self.assertEqual(second.fetches, 2)
+        self.assertEqual(second.zip_code, "10001")
+
+    def test_control_a_rollback_that_worked_keeps_the_session(self):
+        """对照：同样的经过，往回改成功了 —— Amazon 那边也回到 10001，session 留着。"""
+        ok_json = _zip_answer('{"isValidAddress": 1}')
+        good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
+        plans = [{"posts": [ok_json, ok_json], "home_zip": "10001", "pages": [good]}]
+        with mock.patch.object(config, "ZIP_VERIFY_MODE", "standalone"):
+            w, slot, outs, submitted = self._run(
+                plans, [_task(1, "90210"), _task(2, "10001"), _task(3, "10001")])
+        self.assertEqual(len(BuiltSession.built), 1)
+        only = BuiltSession.built[0]
+        self.assertIs(slot.session, only)
+        self.assertEqual(only._session.posts, 2)                 # 切换 + 回滚
+        self.assertEqual(submitted[0]["error_detail"],
+                         "current=10001 target=90210 | 验证页显示的不是 90210")
+        self.assertEqual([o[:2] for o in outs[1:]], [(True, False), (True, False)])
+        self.assertEqual(only.fetches, 2)
 
     def test_control_a_rejected_zip_keeps_the_session(self):
         """对照：Amazon 明确说这个邮编无效。session 没问题，三个任务都失败，
