@@ -38,13 +38,16 @@ UNKNOWN = "unknown"
 DESCRIPTIONS: Dict[str, str] = {
     NETWORK: "网络请求失败（连接错误、DNS 解析失败、连接被重置等）",
     TIMEOUT: "请求超时",
-    BLOCKED: "被 Amazon 判定为异常流量并拦截（403/503，非验证码）",
+    BLOCKED: "被 Amazon 判定为异常流量并拦截：403/503、人机验证页（Continue shopping / checkpoint）、"
+             "AWS WAF 质询（HTTP 202）、未能自动通过的验证码页；error_detail 写明 HTTP 状态码、"
+             "拦截类型与正文长度",
     CAPTCHA: "遇到验证码页面",
     PARSE_ERROR: "页面拿到了，但解析不出预期字段（HTML 结构变化、空页面等）",
     ZIP_SWITCH_FAILED: "切换配送邮编失败",
     VARIANT_OFFSET: "Amazon 把请求重定向到了兄弟 variant 页面（不是目标 ASIN 本身）",
     ZIP_NOT_EFFECTIVE: "邮编设置多次重发仍未生效（页面仍显示默认配送地区）",
-    SESSION_NOT_READY: "worker 本地 session 迟迟未就绪（冷启动/轮换中超时）",
+    SESSION_NOT_READY: "worker 本地 session 建不起来（首页被质询、邮编设不上、代理不通等，"
+                       "具体原因见 error_detail）",
     DISCOVER_FAILED: "发现阶段失败：卖家店铺（F-009）翻不出任何在售 ASIN，"
                      "或关键词搜索（F-010）一页都没成功抓下来；"
                      "也用于 worker 不认识 server 派下来的 task_type（该升级 worker 了）",

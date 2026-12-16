@@ -635,7 +635,7 @@ async function bulkDeleteBatches() {
 // 错误类型 → 中文标签 + Bootstrap 颜色级别
 // 覆盖 worker engine.py 中所有可能产生的 error_type
 const ERROR_TYPES = {
-    blocked:             { label: '被封锁',        color: 'danger',  desc: '亚马逊检测到爬虫，IP/Session 被拦截' },
+    blocked:             { label: '被封锁',        color: 'danger',  desc: '亚马逊检测到爬虫，IP/Session 被拦截（403/503、人机验证页、WAF 质询）' },
     captcha:             { label: '验证码拦截',    color: 'warning', desc: '页面返回验证码（Robot Check）' },
     timeout:             { label: '请求超时',      color: 'warning', desc: '网络请求超时未响应' },
     network:             { label: '网络异常',      color: 'warning', desc: '网络连接问题或代理异常' },
@@ -643,7 +643,7 @@ const ERROR_TYPES = {
     variant_offset:      { label: 'Variant 偏移',  color: 'info',    desc: '亚马逊返回了同一商品下的兄弟变体页面' },
     zip_switch_failed:   { label: '邮编切换失败',  color: 'secondary', desc: 'Session 切换到目标邮编时失败' },
     server_reject:       { label: '服务端拒绝',    color: 'secondary', desc: '服务端检测到结果为空或不合格' },
-    session_not_ready:   { label: 'Session 未就绪', color: 'warning', desc: '采集 Session 还在初始化中' },
+    session_not_ready:   { label: 'Session 未就绪', color: 'warning', desc: '采集 Session 建不起来（首页被质询 / 邮编设不上 / 代理不通）' },
     discover_failed:     { label: '卖家发现失败',  color: 'secondary', desc: '从卖家店铺发现 ASIN 失败' },
     unknown:             { label: '未知',          color: 'secondary', desc: '未分类错误' },
 };
@@ -672,15 +672,50 @@ function localizeErrorDetail(etype, detail) {
 
     // 模式匹配（带参数的 detail）
     let m;
+    // 响应诊断："HTTP 200 checkpoint len=295324 path=/checkpoint/continue"
+    //   状态码 [拦截类型] [len=正文字节数] [path=被重定向到的路径]
+    const BLOCK_KINDS = {
+        checkpoint: '人机验证页（Continue shopping）',
+        waf:        'AWS WAF 质询',
+        http202:    'HTTP 202（未识别的质询）',
+        captcha:    '验证码页',
+        api_block:  'API 封锁页',
+    };
+    const describeResponse = (text) => {
+        const r = String(text).match(
+            /^HTTP (\S+)(?: (checkpoint|waf|http202|captcha|api_block))?(?: len=(\d+))?(?: path=(\S+))?$/);
+        if (!r) return null;
+        const parts = [`HTTP ${esc(r[1])}`];
+        if (r[2]) parts.push(BLOCK_KINDS[r[2]]);
+        if (r[3]) parts.push(`正文 ${Number(r[3]).toLocaleString()} 字节`);
+        if (r[4]) parts.push(`被重定向到 <code>${esc(r[4])}</code>`);
+        return parts.join(' · ');
+    };
+    const asResponse = describeResponse(d);
+    if (asResponse) return asResponse;
+    // "标题为空 (HTTP 200 len=18233)" / "解析不完整（核心字段全部缺失） (HTTP 200 len=…)"
+    m = d.match(/^(标题为空|解析不完整（核心字段全部缺失）) \((HTTP .*)\)$/);
+    if (m) {
+        const head = m[1] === '标题为空'
+            ? '标题字段为空（疑似软拦截/降级页面）'
+            : '解析不完整（价格 / 库存 / 品牌全部缺失）';
+        return `${head} · ${describeResponse(m[2]) || esc(m[2])}`;
+    }
+    // 发现类任务（卖家 / 搜索）被拦截："page=2 HTTP 503 len=2671"（旧版只有 "page=2 HTTP 503"）
+    m = d.match(/^page=(\d+) (HTTP .*)$/);
+    if (m) {
+        return `第 ${esc(m[1])} 页 · ${describeResponse(m[2]) || esc(m[2])}`;
+    }
     // variant 偏移："page=B0XXX requested=B0YYY"
     m = d.match(/^page=(B[0-9A-Z]{9})\s+requested=(B[0-9A-Z]{9})$/);
     if (m) {
         return `实际页面 ASIN：<code>${m[1]}</code>，请求的是：<code>${m[2]}</code>（亚马逊返回了同 parent 下的兄弟变体）`;
     }
-    // zip_switch："current=10001 target=90210"（保险起见 esc）
-    m = d.match(/^current=(\S*)\s+target=(\S+)$/);
+    // zip_switch："current=10001 target=90210"，新版 worker 在后面追加 " | 失败原因"（保险起见 esc）
+    m = d.match(/^current=(\S*)\s+target=(\S+?)(?:\s+\|\s+(.*))?$/);
     if (m) {
-        return `当前 Session 邮编：<code>${esc(m[1]) || '未知'}</code>，目标邮编：<code>${esc(m[2])}</code>`;
+        const why = m[3] ? `；失败原因：${esc(m[3])}` : '';
+        return `当前 Session 邮编：<code>${esc(m[1]) || '未知'}</code>，目标邮编：<code>${esc(m[2])}</code>${why}`;
     }
     // 兜底：原始 detail 必须 esc 后返回避免 XSS；超长截断 300 字符 + tooltip 看全文
     if (d.length > 300) {
