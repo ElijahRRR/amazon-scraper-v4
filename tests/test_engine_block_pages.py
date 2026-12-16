@@ -190,6 +190,9 @@ def drive(responses, *, asin=ASIN, task_zip="10001", slot_kw=None, worker_hook=N
                    enable_screenshot=False)
         w._result_queue = asyncio.Queue()
         w._rate_limiter = None
+        # 环境里设了 DUMP_DEGRADED_HTML=1 也不往仓库的 worker/degraded_dump 里写；
+        # 要测落盘的用例自己用 worker_hook 打开、指到临时目录。
+        w._dump_degraded = False
         if worker_hook:
             worker_hook(w)
         sess = ScriptedSession(responses, zip_code="10001")
@@ -356,6 +359,7 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
             _, sess, _, _, _ = drive([Resp(200, html)], worker_hook=enable)
             files = os.listdir(os.path.join(d, "dump"))
             # 三次重试拿到的是同一种页面：只存第一张，不拿重复样本去占上限
+            # （同一个 ASIN + 邮编只存一次，见下面 test_..._requeued_...）
             self.assertEqual(sess.fetch_calls, config.MAX_RETRIES)
             self.assertEqual(len(files), 1)
             self.assertRegex(files[0], rf"^{ASIN}_10001_\d{{8}}_\d{{6}}_0_notitle\.html$")
@@ -387,6 +391,109 @@ class UnknownPageDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(files), 1)
             self.assertTrue(files[0].endswith("_nocore.html"), files)
             self.assertTrue(files[0].startswith(f"{BOOK_ASIN}_10001_"), files)
+
+    def test_a_requeued_task_is_not_dumped_again(self):
+        """任务失败后 server 会把它重新派回来（同一个 ASIN + 邮编，最多 9 轮）。
+        再来几轮也只有第一张：否则一波同样的未知页面里，三十几个任务就能
+        把 300 张的上限占满。换一个邮编 / 换一个 ASIN 才是新的样本。"""
+        html = blank_page()
+        with tempfile.TemporaryDirectory() as d:
+            async def go():
+                w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
+                           enable_screenshot=False)
+                w._result_queue = asyncio.Queue()
+                w._rate_limiter = None
+                w._dump_degraded = True
+                w._degraded_dump_dir = d
+                fetches = 0
+                with mock.patch.object(eng.asyncio, "sleep", _no_sleep):
+                    for epoch, (asin, zip_code) in enumerate(
+                            [(ASIN, "10001")] * 3 + [(ASIN, "90210"), (BOOK_ASIN, "10001")]):
+                        sess = ScriptedSession([Resp(200, html)], zip_code=zip_code)
+                        task = {"id": 7, "asin": asin, "zip_code": zip_code, "batch_id": 3,
+                                "lease_epoch": epoch, "needs_screenshot": False}
+                        await w._process_task(task, FakeSlot(sess))
+                        fetches += sess.fetch_calls
+                return w, fetches
+            w, fetches = run(go())
+            self.assertEqual(fetches, 5 * config.MAX_RETRIES)
+            names = sorted(os.listdir(d))
+            self.assertEqual(len(names), 3, names)
+            self.assertEqual(
+                sorted(n.split("_")[0] + "_" + n.split("_")[1] for n in names),
+                sorted([f"{ASIN}_10001", f"{ASIN}_90210", f"{BOOK_ASIN}_10001"]))
+            self.assertEqual(w._degraded_dump_count, 3)
+            self.assertEqual(len(w._unparsed_dump_seen), 3)
+
+    def test_a_dump_that_could_not_be_written_is_tried_again_next_time(self):
+        """写盘失败（目录建不出来）不算「存过」：下次同一个 ASIN + 邮编再来还要存。
+        也因此「存过」的记录只在写成功时留下，不会比上限多。"""
+        with tempfile.TemporaryDirectory() as d:
+            blocker = os.path.join(d, "not-a-dir")
+            with open(blocker, "w") as f:
+                f.write("x")
+
+            async def go():
+                w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
+                           enable_screenshot=False)
+                w._dump_degraded = True
+                w._degraded_dump_dir = os.path.join(blocker, "dump")     # 建不出来
+                await w._dump_degraded_html(ASIN, "10001", "<html>1</html>", kind="notitle")
+                seen_after_failure = set(w._unparsed_dump_seen)
+                w._degraded_dump_dir = os.path.join(d, "dump")
+                await w._dump_degraded_html(ASIN, "10001", "<html>2</html>", kind="nocore")
+                await w._dump_degraded_html(ASIN, "10001", "<html>3</html>", kind="notitle")
+                return w, seen_after_failure
+            w, seen_after_failure = run(go())
+            self.assertEqual(seen_after_failure, set())
+            names = os.listdir(os.path.join(d, "dump"))
+            self.assertEqual(len(names), 1, names)
+            self.assertTrue(names[0].endswith("_0_nocore.html"), names)
+            self.assertEqual(w._unparsed_dump_seen, {(ASIN, "10001")})
+
+    def test_the_cap_still_applies_and_capped_pages_are_not_remembered(self):
+        with tempfile.TemporaryDirectory() as d:
+            async def go():
+                w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
+                           enable_screenshot=False)
+                w._dump_degraded = True
+                w._degraded_dump_dir = d
+                w._degraded_dump_max = 2
+                for i in range(5):
+                    await w._dump_degraded_html(f"B0000000{i:02d}", "10001", "<html/>",
+                                                kind="notitle")
+                return w
+            w = run(go())
+            self.assertEqual(len(os.listdir(d)), 2)
+            self.assertEqual(len(w._unparsed_dump_seen), 2)
+
+    def test_delivery_degraded_pages_keep_the_old_file_name_and_are_not_deduplicated(self):
+        """最初的用途（可售但无配送区，重采用尽）：走真的 _process_task 分支，
+        文件名不带后缀；同一个 ASIN + 邮编再来一次照旧再存一张（和改动前一样）。"""
+        html = PRODUCT_HTML % {"zip": "10001"}
+        with tempfile.TemporaryDirectory() as d:
+            async def go():
+                w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
+                           enable_screenshot=False)
+                w._result_queue = asyncio.Queue()
+                w._rate_limiter = None
+                w._dump_degraded = True
+                w._degraded_dump_dir = d
+                outs = []
+                with mock.patch.object(eng.asyncio, "sleep", _no_sleep):
+                    for epoch in range(2):
+                        sess = ScriptedSession([Resp(200, html)], zip_code="10001")
+                        task = {"id": 7, "asin": ASIN, "zip_code": "10001", "batch_id": 3,
+                                "lease_epoch": epoch, "needs_screenshot": False}
+                        outs.append(await w._process_task(task, FakeSlot(sess)))
+                return outs
+            with mock.patch.object(config, "DELIVERY_RETRY_MAX", 0):
+                outs = run(go())
+            self.assertEqual([o[:2] for o in outs], [(True, False), (True, False)])
+            names = sorted(os.listdir(d))
+            self.assertEqual(len(names), 2, names)
+            self.assertRegex(names[0], rf"^{ASIN}_10001_\d{{8}}_\d{{6}}_0\.html$")
+            self.assertRegex(names[1], rf"^{ASIN}_10001_\d{{8}}_\d{{6}}_1\.html$")
 
     def test_degraded_dump_file_name_is_unchanged_for_the_original_use(self):
         """最初的用途（可售但无配送区）不带后缀：文件名和改动前一样。"""
@@ -607,12 +714,16 @@ def _zip_answer(text):
 
 
 class _Http:
-    """AmazonSession._session 的替身：POST 按脚本回放（放完重复最后一个）。"""
+    """AmazonSession._session 的替身：POST 按脚本回放（放完重复最后一个）；
+    GET 只有 standalone 模式的邮编验证会用到，回一张显示 session 当前邮编的首页
+    （即「POST 被接受的邮编总会生效」）。"""
 
-    def __init__(self, posts):
+    def __init__(self, posts, owner=None):
         self._posts = list(posts)
         self._last = self._posts[-1] if self._posts else None
+        self._owner = owner
         self.posts = 0
+        self.gets = 0
         self.closed = False
         self.cookies = types.SimpleNamespace(
             jar=[types.SimpleNamespace(name="session-id", value="000")],
@@ -621,6 +732,11 @@ class _Http:
     async def post(self, url, **kw):
         self.posts += 1
         return self._posts.pop(0) if self._posts else self._last
+
+    async def get(self, url, **kw):
+        self.gets += 1
+        return Resp(200, PRODUCT_HTML % {"zip": self._owner.zip_code},
+                    url="https://www.amazon.com/")
 
     async def close(self):
         self.closed = True
@@ -647,7 +763,7 @@ if _HAVE_CURL:
             if why:
                 self.last_init_error = why
                 return False
-            self._session = _Http(self.plan.get("posts", []))
+            self._session = _Http(self.plan.get("posts", []), owner=self)
             self._initialized = True
             return True
 
@@ -657,12 +773,20 @@ if _HAVE_CURL:
             page = pages[min(self.fetches - 1, len(pages) - 1)] if pages else None
             return page(self) if callable(page) else page
 
+        async def fetch_seller_listing_page(self, seller_id, page=1, max_recv_speed=0):
+            return await self.fetch_product_page(seller_id)
+
+        async def fetch_search_page(self, keyword, page=1, search_params=None,
+                                    max_recv_speed=0):
+            return await self.fetch_product_page(keyword)
+
 
 def _real_worker():
     w = Worker("http://server.invalid", worker_id="w-test", zip_code="10001",
                enable_screenshot=False)
     w._result_queue = asyncio.Queue()
     w._rate_limiter = None
+    w._dump_degraded = False            # 同 drive()：不受环境变量影响
     w.proxy_manager = FakeProxy()
     return w
 
@@ -691,11 +815,14 @@ class RealSlotTests(unittest.TestCase):
             # PRODUCT_HTML 是一张最小的可售页，没有配送区；「可售但无配送区 ⇒
             # 换 IP 重采」那条规则与这里要测的东西无关，关掉。
             mock.patch.object(config, "DELIVERY_RETRY_MAX", 0),
+            # config 在 import 时读环境变量 / .env：部署机上回滚到 standalone 的
+            # 设置不该改变这组测试的结果。要测 standalone 的用例自己再 patch。
+            mock.patch.object(config, "ZIP_VERIFY_MODE", "on_fetch"),
         ):
             p.start()
             self.addCleanup(p.stop)
 
-    def _run(self, plans, tasks, before=None):
+    def _run(self, plans, tasks, before=None, method="_process_task"):
         BuiltSession.plans = list(plans)
 
         async def go():
@@ -708,7 +835,7 @@ class RealSlotTests(unittest.TestCase):
                 # rotate() 有 5 秒防抖：这里不测防抖，把上一次轮换挪到很久以前
                 slot._last_rotate_time = 0.0
                 slot._grace_until = 0.0
-                outs.append(await w._process_task(t, slot))
+                outs.append(await getattr(w, method)(t, slot))
             return w, slot, outs, _drain(w)
         return run(go())
 
@@ -818,6 +945,78 @@ class RealSlotTests(unittest.TestCase):
         self.assertEqual(submitted[0]["error_detail"],
                          f"标题为空 (HTTP 200 len={len(html.encode())})")
 
+    def test_shutdown_does_not_overwrite_the_real_failure_of_a_discovery_task(self):
+        """发现类任务同一条规则：第 1 页被封，随后 worker 关停、换不出新 session ——
+        上报的仍是「第 1 页被封」，不是 session_not_ready / 正在关停。"""
+        the_worker = [None]
+
+        async def before(w, slot):
+            the_worker[0] = w
+
+        def blocked_then_shutdown(sess):
+            the_worker[0]._shutdown_event.set()
+            return Resp(503, "x" * 2671, url=LISTING_URL)
+
+        for method, subject in DiscoveryDetailTests.KINDS:
+            BuiltSession.built = []
+            task = {"id": 9, "asin": subject, "batch_id": 3, "lease_epoch": 0,
+                    "task_meta": json.dumps({"search": {"max_pages": 2}})}
+            w, slot, outs, submitted = self._run(
+                [{"pages": [blocked_then_shutdown]}], [task], before=before, method=method)
+            self.assertEqual(len(BuiltSession.built), 1, method)     # 关停中没再建
+            self.assertEqual(slot.last_init_error, "worker 正在关停", method)
+            self.assertEqual(len(submitted), 1, method)
+            self.assertEqual(submitted[0]["error_type"], error_types.BLOCKED, method)
+            self.assertEqual(submitted[0]["error_detail"], "page=1 HTTP 503 len=2671", method)
+
+    def test_control_a_discovery_task_that_never_got_a_session_during_shutdown(self):
+        """对照：一页都没抓过（没有真实的失败可保留）就关停了 ⇒ 如实报正在关停。"""
+        async def before(w, slot):
+            w._shutdown_event.set()
+
+        for method, subject in DiscoveryDetailTests.KINDS:
+            task = {"id": 9, "asin": subject, "batch_id": 3, "lease_epoch": 0,
+                    "task_meta": json.dumps({"search": {"max_pages": 2}})}
+            w, slot, outs, submitted = self._run([], [task], before=before, method=method)
+            self.assertEqual(submitted[0]["error_type"], error_types.SESSION_NOT_READY, method)
+            self.assertEqual(submitted[0]["error_detail"], "worker 正在关停", method)
+
+    # ── 切邮编的 POST 被一口回绝（503 / WAF 202）：session 没坏，留着 ──
+    def test_a_zip_post_that_was_refused_outright_keeps_the_session(self):
+        """切邮编的接口回了 503（或 WAF 202）：这个任务照旧直接失败，但 session
+        不换 —— 被拒的是这一次请求，cookie 没问题。
+
+        同一个 session 接着把「当前邮编」的任务采成功；等接口恢复，
+        「别的邮编」的任务也在它上面切过去。换掉的话正相反：建新 session
+        也要过同一个接口，接口不通时这个槽位连同邮编的任务都做不了。"""
+        good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
+        waf = load("blockpage/waf_challenge_202.html")
+        refusals = (
+            ("POST HTTP 503 len=4", Resp(503, "busy", url=ZIP_URL)),
+            (f"POST HTTP 202 waf len={len(waf.encode())}",
+             Resp(202, waf, url=ZIP_URL, headers={"x-amzn-waf-action": "challenge"})),
+        )
+        for why, refusal in refusals:
+            BuiltSession.built = []
+            plans = [{"posts": [refusal, _zip_answer('{"isValidAddress": 1}')],
+                      "pages": [good]}]
+            w, slot, outs, submitted = self._run(
+                plans, [_task(1, "90210"), _task(2, "10001"), _task(3, "90210")])
+            self.assertEqual(len(BuiltSession.built), 1, why)        # 没有轮换
+            only = BuiltSession.built[0]
+            self.assertIs(slot.session, only, why)
+            self.assertFalse(only._session.closed, why)
+
+            self.assertEqual(submitted[0]["error_type"], error_types.ZIP_SWITCH_FAILED, why)
+            self.assertEqual(submitted[0]["error_detail"],
+                             f"current=10001 target=90210 | {why}")
+            # 同邮编的任务不需要切换，在这个 session 上照常成功；接口恢复后切过去也成功
+            self.assertEqual([o[:2] for o in outs[1:]], [(True, False), (True, False)], why)
+            self.assertEqual([p.get("error_type") for p in submitted[1:]], [None, None], why)
+            self.assertEqual(only.fetches, 2, why)
+            self.assertEqual(only._session.posts, 2, why)
+            self.assertEqual(only.zip_code, "90210", why)
+
     # ── 切邮编的 POST 回了空正文：坏 session 要被换掉 ──
     def test_a_session_whose_zip_post_comes_back_empty_is_replaced(self):
         """第一个 session 的 cookie 已经失效：切邮编的 POST 回 200 + 空正文。
@@ -825,6 +1024,16 @@ class RealSlotTests(unittest.TestCase):
         第一个任务照旧直接失败（不抓页）；但 session 必须被换掉 ——
         否则后面每一个「别的邮编」的任务都会在同一个坏 session 上、
         用一次 POST 的时间失败一遍。"""
+        self._zip_post_empty_then_replaced()
+
+    def test_the_same_holds_with_standalone_zip_verification(self):
+        """ZIP_VERIFY_MODE=standalone（README 里的回滚设置）：切邮编多一次验证 GET，
+        结论一样 —— 坏 session 被换掉，后面的任务在新 session 上成功。"""
+        with mock.patch.object(config, "ZIP_VERIFY_MODE", "standalone"):
+            second = self._zip_post_empty_then_replaced()
+        self.assertEqual(second._session.gets, 1)        # 新 session 上切邮编时验证了一次
+
+    def _zip_post_empty_then_replaced(self):
         good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
         plans = [
             {"posts": [_zip_answer("")]},                                       # 坏的
@@ -846,6 +1055,7 @@ class RealSlotTests(unittest.TestCase):
         self.assertEqual([p.get("error_type") for p in submitted[1:]], [None, None])
         self.assertEqual(second.zip_code, "90210")
         self.assertEqual(second.fetches, 2)
+        return second
 
     def test_control_a_rejected_zip_keeps_the_session(self):
         """对照：Amazon 明确说这个邮编无效。session 没问题，三个任务都失败，

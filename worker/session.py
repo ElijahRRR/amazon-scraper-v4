@@ -72,10 +72,15 @@ class AmazonSession:
         self.last_init_error: str = ""
         self.last_zip_error: str = ""
         # 最近一次邮编 POST 的失败，是否说明**这个 session 本身**不能用了：
-        # Amazon 给了回应，但回的不是对这个邮编的裁决（非 200，或 200 却不是
-        # JSON —— 后者是 cookie 失效时的样子）。调用方据此决定要不要换 session。
-        # 两种失败不算：网络异常（没拿到回应，session 未必有问题）、
-        # Amazon 明确拒绝了这个邮编（session 在正常对话，是邮编本身不对）。
+        # 接口回了 200，却不是对这个邮编的裁决（正文不是 JSON —— cookie 失效时
+        # 就是 200 + 空正文）。调用方据此决定要不要换 session。
+        # 其余失败都不算：
+        #   · 非 200（503 / 429 / WAF 202）—— 那是这一次请求、这一个出口 IP 被拒，
+        #     隧道代理下一个请求就换 IP 了，说明不了 cookie 有没有问题；
+        #   · 网络异常 —— 根本没拿到回应；
+        #   · Amazon 明确拒绝了这个邮编 —— session 在正常对话，是邮编本身不对。
+        # 这三种情况下 session 多半还能照常采当前邮编的商品，换掉它反而亏：
+        # 建新 session 也要过同一个接口，接口不通时旧的关了、新的又建不起来。
         self.zip_session_suspect: bool = False
         # 智能指纹轮换：随机选择浏览器 profile（UA + impersonate + sec-ch-ua 三者匹配）
         profile = random.choice(config.BROWSER_PROFILES)
@@ -236,8 +241,8 @@ class AmazonSession:
             # 诊断文本里不重复写接口自己的路径；写出来的 path 表示 POST 被带去了别处。
             diag = self.describe_response(resp, expect_in_path=_ZIP_CHANGE_PATH)
             if resp.status_code != 200:
+                # 不置 zip_session_suspect：非 200 是这一次请求被拒，不是 cookie 的问题。
                 self.last_zip_error = f"POST {diag}"
-                self.zip_session_suspect = True
                 logger.warning(f"📍 邮编设置返回 {diag}")
                 return False
 
@@ -625,7 +630,9 @@ class AmazonSession:
         """一个响应的一行诊断文本：``HTTP 200 checkpoint len=295324 path=/checkpoint/continue``。
 
         格式只有一份，在 ``blockpage.describe_response``（那里说明了每一段的含义）。
-        ``expect_in_path``：本次请求本来该落在的路径片段；最终路径含有它时不写 path。
+        ``expect_in_path``：本次请求本来该落在哪里，最终落在那里就不写 path。
+        以 ``/`` 开头的是整条路径，要相等才算（不分大小写、不计结尾的 ``/``）；
+        否则是路径片段（如 ASIN），含有即可。
         任何属性缺失都不抛（测试桩、异常响应）。
         """
         if response is None:

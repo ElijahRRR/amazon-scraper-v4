@@ -400,17 +400,29 @@ class SetZipCodeTests(unittest.TestCase):
 
     # ── zip_session_suspect：这次失败是不是说明 session 本身不能用了 ──
     # engine 据此决定换不换 session（tests/test_engine_block_pages.py 守那一半）。
-    def test_an_answer_that_is_not_a_verdict_makes_the_session_suspect(self):
-        """Amazon 回了话，回的却不是对这个邮编的裁决 ⇒ session 有问题。"""
+    def test_a_200_that_is_not_a_verdict_makes_the_session_suspect(self):
+        """接口回了 200，却不是对这个邮编的裁决 ⇒ cookie 失效了，session 有问题。"""
         for resp in (Resp(200, ""),                              # cookie 失效时的样子
                      Resp(200, "<html>not json</html>"),
-                     Resp(200, "[]"),
-                     Resp(503, "busy"),
+                     Resp(200, "[]")):
+            s, ok = self._post(resp)
+            self.assertFalse(ok)
+            self.assertIs(s.zip_session_suspect, True, (resp.status_code, resp.text[:20]))
+
+    def test_a_request_that_was_refused_outright_does_not(self):
+        """非 200 是这一次请求（这一个出口 IP）被拒，说明不了 cookie 的好坏。
+
+        换掉这样的 session 是亏的：它多半还能照常采当前邮编的商品，而建新
+        session 也要过同一个接口 —— 接口这会儿不通，旧的关了、新的又建不起来。"""
+        for resp in (Resp(503, "busy"),
+                     Resp(429, "slow down"),
                      Resp(202, load("waf_challenge_202.html"),
                           headers={"x-amzn-waf-action": "challenge"})):
             s, ok = self._post(resp)
             self.assertFalse(ok)
-            self.assertIs(s.zip_session_suspect, True, (resp.status_code, resp.text[:20]))
+            self.assertIs(s.zip_session_suspect, False, resp.status_code)
+            self.assertTrue(s.last_zip_error.startswith(f"POST HTTP {resp.status_code}"),
+                            s.last_zip_error)
 
     def test_an_explicit_rejection_of_the_zip_does_not(self):
         """session 在正常对话，是邮编本身不被接受：换 session 也没用。"""
@@ -439,6 +451,13 @@ class SetZipCodeTests(unittest.TestCase):
         self.assertTrue(s.zip_session_suspect)
         self.assertFalse(run(s._set_zip_code()))
         self.assertFalse(s.zip_session_suspect)          # 换了一种失败，也清掉
+
+    def test_a_refusal_right_after_a_suspect_answer_clears_the_flag(self):
+        s = ready_session(FakeHttp(posts=[Resp(200, ""), Resp(503, "busy")]))
+        self.assertFalse(run(s._set_zip_code()))
+        self.assertTrue(s.zip_session_suspect)
+        self.assertFalse(run(s._set_zip_code()))
+        self.assertFalse(s.zip_session_suspect)
 
     def test_a_fresh_session_is_not_suspect(self):
         self.assertIs(make_session().zip_session_suspect, False)
@@ -647,7 +666,17 @@ class ChangeZipCodeTests(unittest.TestCase):
             rollback=Resp(503, "busy", url=AmazonSession.ZIP_CHANGE_URL))
         self.assertFalse(ok)
         self.assertEqual(s.last_zip_error, "验证页显示的不是 90210")
-        # 回滚那次 POST 自己的结论另有去处：session 是否可疑，按它算
+        self.assertIs(s.zip_session_suspect, False)      # 503 不说明 cookie 有问题
+
+    def test_a_rollback_that_finds_the_cookies_dead_marks_the_session(self):
+        """回滚那次 POST 自己的结论另有去处：session 是否可疑，按它算。
+        切换的 POST 成功、验证没过、回滚时接口回了 200 + 空正文 ⇒ cookie 已失效。"""
+        n = session_mod._ZIP_VERIFY_ATTEMPTS
+        s, ok, _ = self._switch_with_verify(
+            gets=[home_page("10001") for _ in range(n)],
+            rollback=Resp(200, "", url=AmazonSession.ZIP_CHANGE_URL))
+        self.assertFalse(ok)
+        self.assertEqual(s.last_zip_error, "验证页显示的不是 90210")
         self.assertIs(s.zip_session_suspect, True)
 
     def test_a_challenged_verification_page_is_the_reported_reason(self):

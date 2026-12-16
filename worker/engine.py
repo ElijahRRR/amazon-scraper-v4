@@ -481,6 +481,8 @@ class Worker:
         self._dump_degraded = getattr(config, "DUMP_DEGRADED_HTML", False)
         self._degraded_dump_max = getattr(config, "DEGRADED_DUMP_MAX", 300)
         self._degraded_dump_count = 0
+        # 已存过「解析不出来的页面」的 (ASIN, 邮编)，见 _dump_degraded_html
+        self._unparsed_dump_seen = set()
         self._degraded_dump_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "degraded_dump")
 
@@ -1342,6 +1344,22 @@ class Worker:
             if offer.get('seller_id'):
                 r["seller_id"] = offer['seller_id']
 
+    def _not_ready_failure(self, slot, prev_type: str, prev_detail: str):
+        """session 没建起来时，这次失败该怎么记 → ``(error_type, error_detail, 原因)``。
+
+        以前这条路不改失败原因，三次都没建起来的任务最后以初始值 `network` +
+        空详情收场 —— 看起来像网络抖动，实际多半是首页被质询或邮编设不上。
+        如实标成 session 未就绪，并带上建 session 时记下的原因。
+
+        例外：worker 关停途中建不了 session，那不是这个任务的失败原因。
+        前面的尝试已经留下了真实的失败（标题为空 / 被封 …）就原样保留，
+        不拿「正在关停」去盖。商品任务和两种发现任务共用这一条规则。
+        """
+        why = _clip_detail(getattr(slot, "last_init_error", "") or "session 初始化失败")
+        if prev_detail and self._shutdown_event.is_set():
+            return prev_type, prev_detail, why
+        return error_types.SESSION_NOT_READY, why, why
+
     async def _dump_degraded_html(self, asin: str, zip_code: str, html: str,
                                   kind: str = ""):
         """把疑似降级页的原始 HTML 存到独立目录（截图流程不碰它），供离线排查。
@@ -1355,13 +1373,22 @@ class Worker:
           ``_notitle`` 解析不出标题，且不是任何已知的拦截页
           ``_nocore``  有标题，但价格 / 库存 / 品牌全部缺失
 
-        后两种每个任务只存第一张（调用方保证）：同一个任务的几次重试拿到的
-        多半是同一种页面，全存只会更快把上限占满。
+        后两种，同一个 ASIN + 邮编在本进程内只存第一张：一个任务本地重试 3 次，
+        失败后 server 还会把它重新派回来几轮，拿到的多半是同一种页面，
+        全存只会更快把上限占满。（无后缀的那种不去重，行为与以前一致。）
         """
         if not self._dump_degraded or not html:
             return
         if self._degraded_dump_count >= self._degraded_dump_max:
             return
+        seen_key = None
+        if kind:
+            seen_key = (asin, zip_code or "")
+            if seen_key in self._unparsed_dump_seen:
+                return
+            # 先占位再写文件（写文件会让出协程），写失败了再撤掉。
+            # 集合里留下的都是写成功的，所以它不会超过上限那么大。
+            self._unparsed_dump_seen.add(seen_key)
         try:
             os.makedirs(self._degraded_dump_dir, exist_ok=True)
             ts = time.strftime("%Y%m%d_%H%M%S")
@@ -1377,6 +1404,8 @@ class Worker:
             elif self._degraded_dump_count == self._degraded_dump_max:
                 logger.info(f"🗂️ 降级页样本已达上限 {self._degraded_dump_max}，停止 dump")
         except Exception as e:
+            if seen_key is not None:
+                self._unparsed_dump_seen.discard(seen_key)
             logger.debug(f"降级页 dump 失败 {asin}: {e}")
 
     # ═══════════════════════════════════════════════
@@ -1488,24 +1517,13 @@ class Worker:
         # 只喂给 derive_zip_verify，不参与任何重试决策。
         zip_glow = None
         delivery_retry_tries = 0  # 疑似降级页（可售但无配送区）的轮换重采计数
-        unparsed_dumped = False   # 解析不出来的页面每个任务只存第一张（见 _dump_degraded_html）
         while attempt < max_retries:
             try:
                 # === Session 获取（本协程私有 slot，独立 session）===
                 if not await slot.ensure_ready():
                     attempt += 1
-                    # 以前这条路不改 last_error_*，三次都没建起来的任务最后以
-                    # 初始值 `network` + 空详情收场 —— 看起来像网络抖动，
-                    # 实际多半是首页被质询或邮编设不上。如实标成 session 未就绪，
-                    # 并带上建 session 时记下的原因。
-                    _why = _clip_detail(
-                        getattr(slot, "last_init_error", "") or "session 初始化失败")
-                    # 例外：worker 关停途中建不了 session，那不是这个任务的失败原因。
-                    # 前面的尝试已经留下了真实的失败（标题为空 / 被封 …）就保留它，
-                    # 不拿「正在关停」去盖。
-                    if not (last_error_detail and self._shutdown_event.is_set()):
-                        last_error_type = error_types.SESSION_NOT_READY
-                        last_error_detail = _why
+                    last_error_type, last_error_detail, _why = self._not_ready_failure(
+                        slot, last_error_type, last_error_detail)
                     logger.warning(
                         f"ASIN {asin} session 未就绪 (尝试 {attempt}/{max_retries}): {_why}")
                     await asyncio.sleep(2)
@@ -1525,14 +1543,17 @@ class Worker:
                     if _zip_err:
                         last_error_detail = _clip_detail(f"{last_error_detail} | {_zip_err}")
                     # 这个任务照旧直接放弃。但 session 要不要留，得看它是怎么失败的：
-                    # Amazon 回了话、回的却不是对邮编的裁决（非 200 / 200 空正文）
-                    # ⇒ session 本身不能用了，换掉。不换的话，下一个任务拿到的还是它，
-                    # 一次 POST 就又失败 —— 这条路不过令牌桶、不 sleep，一个坏 session
-                    # 能以 POST 的速度把队列里所有「别的邮编」的任务挨个判死，
-                    # 直到碰巧来一个同邮编的任务或者 worker 重启。
+                    # 接口回了 200、却没给裁决（空正文）⇒ cookie 已经失效，这个 session
+                    # 换掉。不换的话，下一个任务拿到的还是它，一次 POST 就又失败 ——
+                    # 这条路不过令牌桶、不 sleep，一个坏 session 能以 POST 的速度把
+                    # 队列里所有「别的邮编」的任务挨个判死，直到碰巧来一个同邮编的
+                    # 任务或者 worker 重启。
                     # （「200 空正文」以前被当成切换成功，靠后面「商品页邮编未生效 →
                     # 重发 → 第 3 次冷轮换」自愈；现在在这里就判了失败，轮换也得跟过来。）
-                    # 网络异常、Amazon 明确拒绝该邮编 不算 session 的问题，不换。
+                    # 其余失败（非 200、网络异常、Amazon 明确拒绝该邮编）都不换，和以前
+                    # 一样：那不是 cookie 的问题，session 还能照常采当前邮编的商品；
+                    # 而 rotate() 是先关旧的再建新的，建新的也要过同一个接口 ——
+                    # 接口这会儿不通的话，换掉只会让这个槽位连同邮编的任务也做不了。
                     if getattr(session, "zip_session_suspect", False):
                         await slot.rotate(reason="邮编切换失败")
                     attempt = max_retries  # 直接放弃，避免本地卡死
@@ -1705,9 +1726,7 @@ class Worker:
                     last_error_detail = (
                         f"标题为空 ({_response_diag(session, resp, resp_bytes, expect_in_path=asin)})")
                     logger.warning(f"ASIN {asin} {last_error_detail} (尝试 {attempt}/{max_retries})")
-                    if not unparsed_dumped:
-                        unparsed_dumped = True
-                        await self._dump_degraded_html(asin, zip_code, resp.text, kind="notitle")
+                    await self._dump_degraded_html(asin, zip_code, resp.text, kind="notitle")
                     await slot.rotate_on_empty(asin, reason="标题为空")
                     continue
 
@@ -1764,9 +1783,7 @@ class Worker:
                         "解析不完整（核心字段全部缺失） "
                         f"({_response_diag(session, resp, resp_bytes, expect_in_path=asin)})")
                     logger.warning(f"ASIN {asin} 核心字段全部缺失，疑似降级页面 (尝试 {attempt}/{max_retries})")
-                    if not unparsed_dumped:
-                        unparsed_dumped = True
-                        await self._dump_degraded_html(asin, zip_code, resp.text, kind="nocore")
+                    await self._dump_degraded_html(asin, zip_code, resp.text, kind="nocore")
                     await slot.rotate_on_empty(asin, reason="核心字段缺失")
                     continue
 
@@ -1938,9 +1955,8 @@ class Worker:
                 if not await slot.ensure_ready():
                     attempt += 1
                     if attempt >= max_retries:
-                        last_error_type = error_types.SESSION_NOT_READY
-                        last_error_detail = _clip_detail(
-                            getattr(slot, "last_init_error", "") or "session 初始化失败")
+                        last_error_type, last_error_detail, _ = self._not_ready_failure(
+                            slot, last_error_type, last_error_detail)
                         break
                     await asyncio.sleep(2)
                     continue
@@ -2174,9 +2190,8 @@ class Worker:
                 if not await slot.ensure_ready():
                     attempt += 1
                     if attempt >= max_retries:
-                        last_error_type = error_types.SESSION_NOT_READY
-                        last_error_detail = _clip_detail(
-                            getattr(slot, "last_init_error", "") or "session 初始化失败")
+                        last_error_type, last_error_detail, _ = self._not_ready_failure(
+                            slot, last_error_type, last_error_detail)
                         break
                     await asyncio.sleep(2)
                     continue

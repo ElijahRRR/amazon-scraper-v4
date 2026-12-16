@@ -701,7 +701,8 @@ function localizeErrorDetail(etype, detail) {
             : '解析不完整（价格 / 库存 / 品牌全部缺失）';
         return `${head} · ${describeResponse(m[2]) || esc(m[2])}`;
     }
-    // 发现类任务（卖家 / 搜索）被拦截："page=2 HTTP 503 len=2671"（旧版只有 "page=2 HTTP 503"）
+    // 发现类任务（卖家 / 搜索）被拦截："page=1 HTTP 503 len=2671"（旧版只有 "page=1 HTTP 503"）。
+    // 实际只会是第 1 页：后面的页被拦截时任务按已翻到的页数正常提交，不产生失败明细。
     m = d.match(/^page=(\d+) (HTTP .*)$/);
     if (m) {
         return `第 ${esc(m[1])} 页 · ${describeResponse(m[2]) || esc(m[2])}`;
