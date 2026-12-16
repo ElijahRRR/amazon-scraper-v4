@@ -140,6 +140,7 @@ class FakeSlot:
     def __init__(self, session, ready=None, zip_ok=True, init_error=""):
         self.session = session
         self.rotations = []
+        self.forced = []                # 与 rotations 一一对应：这次轮换是否带 force
         self._ready = list(ready) if ready is not None else None
         self._zip_ok = zip_ok
         self.last_init_error = init_error
@@ -157,11 +158,13 @@ class FakeSlot:
     async def repost_zip(self, target_zip):
         return False
 
-    async def rotate(self, reason="轮换"):
+    async def rotate(self, reason="轮换", force=False):
         self.rotations.append(reason)
+        self.forced.append(force)
 
     async def rotate_on_empty(self, asin, reason=""):
         self.rotations.append(reason)
+        self.forced.append(False)
 
     def note_success(self):
         pass
@@ -629,6 +632,7 @@ class ZipSwitchFailedTests(unittest.TestCase):
         任务本身照旧直接放弃（不抓页、不本地重试）。"""
         sess, p = self._drive("POST HTTP 200 len=0 非JSON", suspect=True)
         self.assertEqual(self.slot.rotations, ["邮编切换失败"])
+        self.assertEqual(self.slot.forced, [True])       # 不受 5 秒防抖影响，见 RealSlotTests
         self.assertEqual(sess.fetch_calls, 0)
         self.assertEqual(p["error_type"], error_types.ZIP_SWITCH_FAILED)
 
@@ -848,7 +852,7 @@ class RealSlotTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _run(self, plans, tasks, before=None, method="_process_task"):
+    def _run(self, plans, tasks, before=None, method="_process_task", reset_debounce=True):
         BuiltSession.plans = list(plans)
 
         async def go():
@@ -858,9 +862,11 @@ class RealSlotTests(unittest.TestCase):
                 await before(w, slot)
             outs = []
             for t in tasks:
-                # rotate() 有 5 秒防抖：这里不测防抖，把上一次轮换挪到很久以前
-                slot._last_rotate_time = 0.0
-                slot._grace_until = 0.0
+                if reset_debounce:
+                    # rotate() 有 5 秒防抖：多数用例不测它，把上一次轮换挪到很久以前。
+                    # 测试里不真等，不挪的话每个任务都落在上一次轮换的 5 秒之内。
+                    slot._last_rotate_time = 0.0
+                    slot._grace_until = 0.0
                 outs.append(await getattr(w, method)(t, slot))
             return w, slot, outs, _drain(w)
         return run(go())
@@ -1110,6 +1116,68 @@ class RealSlotTests(unittest.TestCase):
         self.assertEqual([o[:2] for o in outs[1:]], [(True, False), (True, False)])
         self.assertEqual(second.fetches, 2)
         self.assertEqual(second.zip_code, "10001")
+
+    def test_a_suspect_session_is_replaced_even_right_after_a_rotation(self):
+        """rotate() 有 5 秒防抖，而「刚换上新 session → 马上切邮编 → 又失败」正好
+        落在这 5 秒里（新 session 总是建在默认邮编上）。可疑的 session 不能因为
+        「刚换过」就留下：standalone 模式下，下一个同邮编的任务会直接用它抓页，
+        交上去另一个邮编的数据。
+
+        这里不挪防抖的时钟：三个任务都发生在第一次轮换后的 5 秒之内。"""
+        ok_json = _zip_answer('{"isValidAddress": 1}')
+        good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
+        bad = {"posts": [ok_json, Resp(503, "busy", url=ZIP_URL)], "home_zip": "10001",
+               "pages": [good]}
+        plans = [dict(bad), dict(bad), {"posts": [ok_json], "pages": [good]}]
+        with mock.patch.object(config, "ZIP_VERIFY_MODE", "standalone"):
+            w, slot, outs, submitted = self._run(
+                plans, [_task(1, "90210"), _task(2, "90210"), _task(3, "10001"),
+                        _task(4, "10001")],
+                reset_debounce=False)
+        first, second, third = BuiltSession.built
+        self.assertEqual((first.fetches, second.fetches), (0, 0))   # 两个可疑的都没再抓页
+        self.assertIs(slot.session, third)
+        self.assertEqual([p.get("error_type") for p in submitted],
+                         [error_types.ZIP_SWITCH_FAILED, error_types.ZIP_SWITCH_FAILED,
+                          None, None])
+        self.assertEqual(third.fetches, 2)
+        self.assertEqual(third.zip_code, "10001")
+
+    def test_the_same_right_after_a_rotation_with_dead_cookies(self):
+        """默认的 on_fetch 模式、cookie 失效（POST 回 200 空正文）的同一种先后顺序：
+        换上来的 session 也是坏的，同样要再换，不被防抖留下。"""
+        good = lambda sess: Resp(200, PRODUCT_HTML % {"zip": sess.zip_code})  # noqa: E731
+        plans = [
+            {"posts": [_zip_answer("")]},
+            {"posts": [_zip_answer("")]},
+            {"posts": [_zip_answer('{"isValidAddress": 1}')], "pages": [good]},
+        ]
+        w, slot, outs, submitted = self._run(
+            plans, [_task(1, "90210"), _task(2, "90210"), _task(3, "90210")],
+            reset_debounce=False)
+        self.assertEqual(len(BuiltSession.built), 3)
+        self.assertIs(slot.session, BuiltSession.built[2])
+        self.assertEqual([p.get("error_type") for p in submitted],
+                         [error_types.ZIP_SWITCH_FAILED, error_types.ZIP_SWITCH_FAILED, None])
+
+    def test_control_other_rotations_are_still_debounced(self):
+        """对照：防抖对别的轮换照旧生效 —— 5 秒内的第二次普通轮换不换 session。"""
+        BuiltSession.plans = [{}, {}, {}]
+
+        async def go():
+            w = _real_worker()
+            slot = eng.SessionSlot(w)
+            await slot.ensure_ready()
+            await slot.rotate(reason="被封锁")
+            after_first = slot.session
+            await slot.rotate(reason="被封锁")              # 5 秒内：不换
+            kept = slot.session is after_first
+            await slot.rotate(reason="邮编切换失败", force=True)
+            return kept, slot.session is after_first
+        kept, still_same = run(go())
+        self.assertTrue(kept)
+        self.assertFalse(still_same)
+        self.assertEqual(len(BuiltSession.built), 3)
 
     def test_control_a_rollback_that_worked_keeps_the_session(self):
         """对照：同样的经过，往回改成功了 —— Amazon 那边也回到 10001，session 留着。"""

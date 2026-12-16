@@ -1075,7 +1075,7 @@ curl -X PUT http://<server>:8899/api/settings \
 **没有全局共享 session。** 每个采集协程各自持有一个独立的 `SessionSlot`（各自的 `AmazonSession`/指纹/Cookie），一次轮换只影响它自己所在的协程，其它协程照常采集——不再需要"后台预热一个全局热备 session、轮换瞬间切换"这套机制。
 
 - **主动轮换**：单个 slot 累计 `SESSION_ROTATE_EVERY`（默认 1000）次成功请求后触发
-- **被动轮换**：被封 / 验证码 / API 封锁 / 非美元价格 / 核心字段全空时触发；`rotate()` 内部是**先关旧 session 再开新 session**（不是延迟关闭），同一个 slot 两次轮换之间有 5s 防抖
+- **被动轮换**：被封 / 验证码 / API 封锁 / 非美元价格 / 核心字段全空时触发；`rotate()` 内部是**先关旧 session 再开新 session**（不是延迟关闭），同一个 slot 两次轮换之间有 5s 防抖（切邮编失败后换掉可疑 session 的那一次不受防抖影响，否则它会留下来继续抓页）
 - **variant_offset 不轮换**：避免打爆隧道 QPS，见上一节
 
 ### TPS 代理模式

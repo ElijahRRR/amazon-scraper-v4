@@ -239,6 +239,7 @@ class SessionSlot:
 
     轮换规则下沉到每个 slot 各自维护（不再全局）：
       - 被封 / 验证码 / 非美国区 → 即刻冷轮换（5s 防抖）
+      - 切邮编失败且 session 被标成可疑 → 即刻冷轮换（不受防抖影响）
       - 空标题 / 降级页 → 累计计数，宽限期外/达阈值即轮换
       - 主动轮换 → 成功累计到 SESSION_ROTATE_EVERY
     一个 slot 轮换只影响它自己，其它 slot 继续采集（故不再需要全局热备 hot-swap）。
@@ -307,10 +308,15 @@ class SessionSlot:
     def should_rotate_proactive(self) -> bool:
         return self._success_since_rotate >= self._w._rotate_every
 
-    async def rotate(self, reason: str = "轮换"):
-        """冷轮换本 slot 的 session（5s 防抖）。只影响本 slot，其它 slot 不停。"""
+    async def rotate(self, reason: str = "轮换", force: bool = False):
+        """冷轮换本 slot 的 session（5s 防抖）。只影响本 slot，其它 slot 不停。
+
+        ``force=True`` 跳过防抖，用在「这个 session 不能再抓任何一页」的场合
+        （切邮编失败后被标成可疑）。别的轮换刚换过就不必再换 —— 留着旧 session
+        顶多再失败一次；可疑的 session 留下来，交出去的却可能是另一个邮编的数据。
+        """
         now = time.monotonic()
-        if now - self._last_rotate_time < 5:
+        if not force and now - self._last_rotate_time < 5:
             return
         logger.info(f"🔄 [slot] Session {reason}，冷轮换")
         await self._close()
@@ -1388,7 +1394,7 @@ class Worker:
                 return
             # 先占位再写文件（写文件会让出协程，同一个键的另一个协程这时进来
             # 就该看到「已经有人在存了」），写失败了再撤掉。
-            # 集合里最后留下的只有写成功的，和已存的张数一样多，受同一个上限约束。
+            # 集合里最后留下的只有写成功的，不多于已存的张数。
             self._unparsed_dump_seen.add(seen_key)
         try:
             os.makedirs(self._degraded_dump_dir, exist_ok=True)
@@ -1558,8 +1564,11 @@ class Worker:
                     # 任务也做不了。
                     # 还有一种要换：standalone 模式下切换被接受、验证没过、往回改又没
                     # 成功 —— session 停在哪个邮编已经说不清（AmazonSession 会置同一个标记）。
+                    # force：这次轮换不能被 5 秒防抖吞掉。新 session 总是建在默认邮编上，
+                    # 「刚轮换完、马上切邮编、又失败」是常见的先后顺序，正好落在防抖
+                    # 窗口里；可疑的 session 一旦留下，下一个同邮编的任务就直接用它抓页了。
                     if getattr(session, "zip_session_suspect", False):
-                        await slot.rotate(reason="邮编切换失败")
+                        await slot.rotate(reason="邮编切换失败", force=True)
                     attempt = max_retries  # 直接放弃，避免本地卡死
                     break
 
