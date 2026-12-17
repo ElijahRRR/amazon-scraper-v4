@@ -910,7 +910,6 @@ amazon-scraper-v4/
     metrics.py            # 性能指标收集（滑窗 + 双 EWMA）
     screenshot.py         # Playwright 截图子进程
     ziputil.py            # 邮编（不是压缩包）校验工具：判断配送控件里是否命中目标邮编
-    blockpage.py          # 质询页识别（Continue shopping / checkpoint、AWS WAF 202）：只识别、不自动通过
   extension/            # 浏览器插件（Chrome/Edge MV3），见 extension/README.md
     manifest.json
     src/page.js           # 页面识别 + ASIN/卖家抽取（纯函数，有 jsdom 规格用例）
@@ -1009,12 +1008,9 @@ amazon-scraper-v4/
 ┌────────────────────────────────────────────────────────────────┐
 │ 层 1：Worker 本地处理（按错误类型分流，预算 MAX_RETRIES=3）      │
 │   网络超时/无响应        → 本地重试，不轮换 session              │
-│   命中 block/验证码/质询页/API 封锁 → 轮换 session，但只出手一次，│
+│   命中 block/验证码/API 封锁 → 轮换 session，但只出手一次，       │
 │                              立刻扔给层 2（不占本地重试预算）    │
-│   variant_offset / 邮编切换失败 → 不在本地重试，直接上报失败。    │
-│     邮编切换失败时，若切换接口回了 200 却没给裁决（空正文，即    │
-│     cookie 已失效），或 standalone 模式下验证没过、往回改又没    │
-│     成功，顺手把这个 session 换掉；切换请求被 503 回绝不换       │
+│   variant_offset / 邮编切换失败 → 完全不重试不轮换，直接终态失败  │
 │   解析失败/空标题/非美元价格/核心字段全空 → 轮换 + 本地重试        │
 │   配送信息缺失（疑似降级页） → 独立重试预算，不占用上面的循环     │
 ├────────────────────────────────────────────────────────────────┤
@@ -1075,7 +1071,7 @@ curl -X PUT http://<server>:8899/api/settings \
 **没有全局共享 session。** 每个采集协程各自持有一个独立的 `SessionSlot`（各自的 `AmazonSession`/指纹/Cookie），一次轮换只影响它自己所在的协程，其它协程照常采集——不再需要"后台预热一个全局热备 session、轮换瞬间切换"这套机制。
 
 - **主动轮换**：单个 slot 累计 `SESSION_ROTATE_EVERY`（默认 1000）次成功请求后触发
-- **被动轮换**：被封 / 验证码 / API 封锁 / 非美元价格 / 核心字段全空时触发；`rotate()` 内部是**先关旧 session 再开新 session**（不是延迟关闭），同一个 slot 两次轮换之间有 5s 防抖（切邮编失败后换掉可疑 session 的那一次不受防抖影响，否则它会留下来继续抓页）
+- **被动轮换**：被封 / 验证码 / API 封锁 / 非美元价格 / 核心字段全空时触发；`rotate()` 内部是**先关旧 session 再开新 session**（不是延迟关闭），同一个 slot 两次轮换之间有 5s 防抖
 - **variant_offset 不轮换**：避免打爆隧道 QPS，见上一节
 
 ### TPS 代理模式
@@ -1097,7 +1093,7 @@ curl -X PUT http://<server>:8899/api/settings \
 
 ### 配送降级页检测
 
-部分请求会被 Amazon 判定为可疑（数据中心 IP 经 TPS 轮换代理），返回"能买但没有配送区"的降级页：标题/价格/图片正常，但配送 ETA 和变体报价被拿掉。商品明明可售（FBA/In Stock）却拿不到配送区时，判定为降级页 → 换 IP 重采，最多 `DELIVERY_RETRY_MAX`（默认 2）次仍未恢复才接受 N/A。这个重试预算和上面"分层重试架构"里的常规重试预算是分开计的，互不占用。`DUMP_DEGRADED_HTML=1` 可以把重试耗尽后仍判定为降级的原始 HTML 存盘（`worker/degraded_dump/`），供离线分析、收紧检测条件；同一个开关也会存下「解析不出标题、又不是任何已知拦截页」（文件名以 `_notitle` 结尾）和「有标题但价格 / 库存 / 品牌全部缺失」（以 `_nocore` 结尾）的页面，这两种对同一个 ASIN + 邮编只存第一张（同一个 worker 进程内；任务失败后被重新派发也不再存）。`DEGRADED_DUMP_MAX`（默认 300）是这三种页面共用的上限，防止塞满磁盘。
+部分请求会被 Amazon 判定为可疑（数据中心 IP 经 TPS 轮换代理），返回"能买但没有配送区"的降级页：标题/价格/图片正常，但配送 ETA 和变体报价被拿掉。商品明明可售（FBA/In Stock）却拿不到配送区时，判定为降级页 → 换 IP 重采，最多 `DELIVERY_RETRY_MAX`（默认 2）次仍未恢复才接受 N/A。这个重试预算和上面"分层重试架构"里的常规重试预算是分开计的，互不占用。`DUMP_DEGRADED_HTML=1` 可以把重试耗尽后仍判定为降级的原始 HTML 存盘（`worker/degraded_dump/`），供离线分析、收紧检测条件；`DEGRADED_DUMP_MAX`（默认 300）限制最多存多少张，防止塞满磁盘。
 
 ### 双解析引擎
 
