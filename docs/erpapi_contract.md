@@ -633,13 +633,13 @@ while True:
 |---|---|
 | `network` | 网络请求失败（连接错误、DNS 解析失败、连接被重置等） |
 | `timeout` | 请求超时 |
-| `blocked` | 被 Amazon 判定为异常流量并拦截（403/503，非验证码） |
+| `blocked` | 被 Amazon 判定为异常流量并拦截：403/503、人机验证页（Continue shopping / checkpoint）、AWS WAF 质询（HTTP 202）、未能自动通过的验证码页；error_detail 写明 HTTP 状态码、拦截类型与正文长度 |
 | `captcha` | 遇到验证码页面 |
 | `parse_error` | 页面拿到了，但解析不出预期字段（HTML 结构变化、空页面等） |
 | `zip_switch_failed` | 切换配送邮编失败 |
 | `variant_offset` | Amazon 把请求重定向到了兄弟 variant 页面（不是目标 ASIN 本身）。不自动重试（见 §2.x 重试策略：`LIMITED_RETRY_ERROR_TYPES` cap=1） |
 | `zip_not_effective` | 邮编设置多次重发仍未生效（页面仍显示默认配送地区） |
-| `session_not_ready` | worker 本地 session 迟迟未就绪（冷启动/轮换中超时） |
+| `session_not_ready` | worker 本地 session 建不起来（首页被质询、邮编设不上、代理不通等，具体原因见 error_detail） |
 | `discover_failed` | 卖家店铺发现阶段失败（找不到任何在售 ASIN） |
 | `server_reject` | server 端二次校验判定这条结果本身不合法，直接判失败——**不是** worker 上报的原始类型，是 server 改写的 |
 | `unknown` | worker 上报的 `error_type` 不在此表中，server 入口已改写成 `unknown`；原始值会被保留在 `error_detail` 开头（形如 `[unrecognized_type:xxx] 原始 detail`），不丢信息 |
@@ -647,6 +647,22 @@ while True:
 > `error_type` 只是短代码；`error_detail` 才是给人看的具体信息（HTTP 状态码、
 > 异常消息等，截断到 500 字符）。两者总是成对出现，别指望单独一个字段
 > 就能读懂失败原因。
+>
+> `error_detail` 是**给人读的自由文本**，格式会随 worker 版本变化，不要按它做
+> 程序判断（分类请用 `error_type`）。目前常见的几种写法：
+>
+> | 示例 | 含义 |
+> |---|---|
+> | `HTTP 200 checkpoint len=295324 path=/checkpoint/continue` | 请求被重定向到「Continue shopping」人机验证页（HTTP 200，正文 295 KB） |
+> | `HTTP 202 waf len=2007` | AWS WAF 质询壳页 |
+> | `HTTP 200 captcha len=3781` | 验证码页，没能自动通过（图片识别失败，或页面上根本没有图片可识别） |
+> | `HTTP 503 len=2671` | 普通的 503 |
+> | `标题为空 (HTTP 200 len=18233 path=/some/page)` | 页面拿到了但没有商品标题；括号里是状态码、正文字节数、被重定向到的路径（没被重定向时省略） |
+> | `page=1 HTTP 503 len=2671` | 发现类任务（卖家店铺 / 关键词搜索）：第 1 页被拦截。前面多一段 `page=N`，其余同上。目前只会是 `page=1`：从第 2 页起被拦截时，任务按已经翻到的页数正常提交，不算失败 |
+> | `current=10001 target=90210 \| POST HTTP 200 len=0 非JSON` | 切邮编失败；`\|` 后面是具体原因：切换请求得到的回应，或 `验证页显示的不是 90210`（请求被接受了，但页面没有反映出来） |
+> | `首页 HTTP 202 waf len=2007` | `session_not_ready`：建 session 时首页被质询 |
+>
+> 路径一律**不带** query（质询 token、搜索词都在 query 里）。
 
 #### 错误响应
 
