@@ -41,6 +41,14 @@
     </div>
 </div>
 
+<!-- 全机群运行指标（worker/runstats.py；没有任何新版 worker 在线时整块隐藏）-->
+<div class="card mb-4 d-none" id="fleet-run">
+    <div class="card-body py-2 px-3">
+        <div class="text-secondary mb-1" style="font-size:0.75rem" id="fleet-run-title">运行指标 · 在线 Worker 合计</div>
+        <div class="worker-metrics" id="fleet-run-body"></div>
+    </div>
+</div>
+
 <!-- 第二行：Worker 卡片网格 -->
 <div class="row g-3 mb-4" id="worker-grid">
     <!-- JS 动态填充 -->
@@ -174,6 +182,82 @@
         return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     }
 
+    // ---- 运行指标（worker/runstats.py；旧版 worker 不报、离线 worker 不显示）----
+    // 次数都是「最近约 1 分钟」折算成每分钟；「协程」两项是这段时间里平均有几个协程处在那一步。
+    // 速度掉下来时按这个顺序看：
+    //   有效会话少、协程大多在建会话 → 卡在建 session；再看首页 202 占比、邮编成功率是哪一步；
+    //   有效会话够、协程大多在等（令牌 / 并发）→ 卡在限速；商品请求多、入库少 → 卡在页面本身或提交。
+    function num(v) {
+        var n = Number(v);
+        return (v == null || isNaN(n)) ? null : n;
+    }
+    function ratioText(part, whole) {
+        part = num(part); whole = num(whole);
+        if (!whole || part == null) return '-';
+        return (part / whole * 100).toFixed(0) + '%';
+    }
+    function pctText(p, partFallback, wholeFallback) {
+        // 新版 worker 直接报 pct（用原始次数算的 0–1）；没有时用每分钟次数近似
+        p = num(p);
+        if (p != null) return (p * 100).toFixed(0) + '%';
+        return ratioText(partFallback, wholeFallback);
+    }
+    function perMin(v) {
+        var n = num(v);
+        if (n == null) return '-';
+        return (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + '/min';
+    }
+    function secs(v) {
+        var n = num(v);
+        return n == null ? '-' : n.toFixed(1) + 's';
+    }
+    function coros(v) {
+        var n = num(v);
+        return n == null ? '-' : n.toFixed(1);
+    }
+    function sumOf(obj, keys) {
+        if (!obj) return null;
+        var t = 0, any = false;
+        keys.forEach(function(k) { var n = num(obj[k]); if (n != null) { t += n; any = true; } });
+        return any ? t : null;
+    }
+    function runItems(r, pc, a, g, oc) {
+        var item = function(label, value, title) {
+            return '<div class="wm-item" title="' + escapeHtml(title) + '"><span class="wm-label">' + label +
+                '</span><span class="wm-value">' + value + '</span></div>';
+        };
+        var zipOk = (num(r.zip_ok_json) || 0) + (num(r.zip_ok_nonjson) || 0);
+        var building = g.building != null ? g.building : null;
+        return item('有效会话', val(g.slots_ready) + ' / ' + val(g.slots), '手里有可用 session 的采集协程 / 全部采集协程') +
+            item('建会话中', val(building), '正在建 session 的协程（含排队 ' + val(g.init_waiting) + '、初始化中 ' +
+                 val(g.init_running) + '、两次尝试之间的退避）') +
+            item('建会话', perMin(r.init_calls) + ' ' + pctText(pc.init_ok, r.init_ok, r.init_calls),
+                 '每分钟调用 session 初始化的次数与成功率；平均耗时 ' + secs(a.init_s) + '，平均排队 ' + secs(a.init_gate_s)) +
+            item('首页 202', pctText(pc.home_202, r.home_202, r.home_total),
+                 '初始化时首页 GET 返回 HTTP 202（通常是 AWS WAF 质询）的比例；首页请求 ' + perMin(r.home_total) +
+                 '；验证页 202 ' + perMin(r.vfy_202)) +
+            item('邮编成功', pctText(pc.zip_ok, zipOk, r.zip_post) + (num(a.zip_post_s) != null ? ' · ' + secs(a.zip_post_s) : ''),
+                 '邮编 POST 成功率（含 200 但正文不是 JSON：' + perMin(r.zip_ok_nonjson) + '）· 平均耗时') +
+            item('协程·建会话', coros(oc && oc.building != null ? oc.building : sumOf(oc, ['init_gate', 'init', 'init_backoff'])),
+                 '平均有几个协程在建 session：排队 ' + coros(oc && oc.init_gate) + ' · 初始化 ' + coros(oc && oc.init) +
+                 ' · 退避 ' + coros(oc && oc.init_backoff)) +
+            item('协程·请求', coros(sumOf(oc, ['dp_token', 'dp_sem', 'dp_http'])),
+                 '平均有几个协程在商品页请求上：等令牌 ' + coros(oc && oc.dp_token) + ' · 等并发 ' +
+                 coros(oc && oc.dp_sem) + ' · HTTP ' + coros(oc && oc.dp_http)) +
+            item('商品请求', perMin(r.dp_req), '每分钟发出的商品页请求；单次 HTTP 平均 ' + secs(a.dp_http_s)) +
+            item('成功入库', perMin(r.stored), '每分钟 server 确认写入的成功结果') +
+            item('质询页', perMin(r.dp_challenge), '每分钟遇到的 checkpoint / WAF 质询页（商品页）；被封 ' +
+                 perMin(r.dp_blocked) + '，无响应 ' + perMin(r.dp_none) + '，其他失败 ' + perMin(r.dp_other));
+    }
+    function renderRunStats(run) {
+        if (!run || !run.rate) return '';
+        return '<div class="text-secondary mt-2 mb-1" style="font-size:0.75rem">运行指标（近 ' +
+                val(run.win_s, 's', 0) + '；次数按每分钟计）</div>' +
+            '<div class="worker-metrics">' +
+                runItems(run.rate, run.pct || {}, run.avg || {}, run.gauge || {}, run.occ || null) +
+            '</div>';
+    }
+
     // ---- worker grid update ----
     function renderWorkerCard(w) {
         const safeId = escapeHtml(w.worker_id);
@@ -216,6 +300,7 @@
                         '<div class="wm-item"><span class="wm-label">已接受</span><span class="wm-value">' + val(w.accepted) + '</span></div>' +
                         '<div class="wm-item"><span class="wm-label">已过期</span><span class="wm-value" style="color:' + (w.stale > 0 ? 'var(--metric-warn)' : 'inherit') + '">' + val(w.stale) + '</span></div>' +
                     '</div>' +
+                    (isOnline ? renderRunStats(w.run) : '') +
                     '<div class="worker-footer">' +
                         '<span><i class="bi bi-clock"></i> ' + fmtDuration(w.uptime) + '</span>' +
                         '<span><i class="bi bi-activity"></i> ' + epochToCST(w.last_seen) + '</span>' +
@@ -232,6 +317,7 @@
         if (!workers || workers.length === 0) {
             grid.innerHTML = '';
             empty.classList.remove('d-none');
+            updateFleetRun([]);
             return;
         }
         empty.classList.add('d-none');
@@ -243,6 +329,28 @@
         });
 
         grid.innerHTML = workers.map(renderWorkerCard).join('');
+        updateFleetRun(workers);
+    }
+
+    // 在线且上报了运行指标的 worker 合计：一眼看出整个机群慢在哪一步。
+    function updateFleetRun(workers) {
+        const box = document.getElementById('fleet-run');
+        const live = (workers || []).filter(w => w.online && w.run && w.run.rate);
+        if (!live.length) { box.classList.add('d-none'); return; }
+        box.classList.remove('d-none');
+        const add = (section) => {
+            const out = {};
+            live.forEach(w => {
+                const o = w.run[section] || {};
+                Object.keys(o).forEach(k => { const n = num(o[k]); if (n != null) out[k] = (out[k] || 0) + n; });
+            });
+            return out;
+        };
+        const r = add('rate'), g = add('gauge'), oc = add('occ');
+        // 合计的比例只能从次数算；平均耗时不合计（各台样本数不同），显示为 "-"
+        document.getElementById('fleet-run-title').textContent =
+            '运行指标 · 在线 Worker 合计（' + live.length + ' 台上报；最近约 1 分钟，次数按每分钟计）';
+        document.getElementById('fleet-run-body').innerHTML = runItems(r, {}, {}, g, oc);
     }
 
     // ---- fetch & refresh ----

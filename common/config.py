@@ -121,9 +121,13 @@ ZIP_REPOST_MAX_TRIES = int(os.environ.get("ZIP_REPOST_MAX_TRIES", "2"))
 # 却拿不到配送区时，判为降级页 → 轮换换 IP 重采，最多重采 N 次仍无配送才接受 N/A。
 # 每次命中多花代理请求；能否恢复取决于换 IP 后是否仍降级（真机验证）。设 0 关闭。
 DELIVERY_RETRY_MAX = int(os.environ.get("DELIVERY_RETRY_MAX", "2"))
-# 降级页样本采集（排查用，默认关）：DUMP_DEGRADED_HTML=1 时，把重采用尽后仍判定为
-# 降级页（可售但无配送区）的原始 HTML 另存到 worker/degraded_dump（截图流程不碰它），
-# 供离线分析、收紧检测条件。DEGRADED_DUMP_MAX 限制最多存多少张，防塞满磁盘。
+# 降级页样本采集（排查用，默认关）：DUMP_DEGRADED_HTML=1 时，把下面三种页面的原始 HTML
+# 另存到 worker/degraded_dump（截图流程不碰它），供离线分析、收紧检测条件：
+#   1. 重采用尽后仍判定为降级页（可售但无配送区）的页面        文件名无后缀
+#   2. 解析不出标题、又不是任何已知拦截页的页面                文件名以 _notitle 结尾
+#   3. 有标题但价格 / 库存 / 品牌全部缺失的页面                文件名以 _nocore 结尾
+# 后两种对同一个 ASIN + 邮编只存第一张（任务失败后被重新派发也不再存）。
+# 三种共用 DEGRADED_DUMP_MAX 这一个上限（防塞满磁盘；计数和去重都随 worker 进程重启清零）。
 DUMP_DEGRADED_HTML = os.environ.get("DUMP_DEGRADED_HTML", "0") == "1"
 DEGRADED_DUMP_MAX = int(os.environ.get("DEGRADED_DUMP_MAX", "300"))
 
