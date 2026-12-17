@@ -16,8 +16,6 @@ from typing import Optional, List, Dict, Any, Tuple
 # 「观测到的邮编」与「邮编是否生效」必须永远看同一个挂件，否则会出现
 # zip_verify=confirmed 但 zip_effective_in_html 判 False 这种自相矛盾的记录。
 from worker.ziputil import _GLOW_LINE2_RE as _GLOW_INGRESS_LINE2_RE
-# 质询页特征同样只有一份真源（worker/blockpage.py），与 AmazonSession.is_blocked 共用。
-from worker import blockpage as _blockpage
 
 # P4.2：**worker -> common 的新依赖**（本文件此前只 import worker.ziputil）。
 # 打包上没问题 —— worker/engine.py、session.py、proxy.py、metrics.py、adaptive.py
@@ -1121,21 +1119,7 @@ class AmazonParser:
         try:
             nodes = tree.css('div#availability *')
             full = " ".join(n.text(strip=True) for n in nodes if n.text(strip=True)).lower()
-            if "currently unavailable" in full:
-                return True
-            if full.strip():
-                # #availability 有别的状态文案（In Stock / Only 1 left ...）⇒ 以它为准
-                return False
-            # 图书版式（div#dp.book）的缺货页**没有** #availability：
-            # 「Currently unavailable.」写在购买框的 #outOfStock 里
-            # （#buybox > #outOfStockBuyBox_feature_div > form#addToCart > #outOfStock）。
-            # 只读 #availability 时这类页面的价格/库存/品牌全是 N/A，被 engine 判成
-            # 「核心字段全部缺失」反复重试直到失败 —— 实际上它是一个确定的
-            # 「不可售」。仅在 #availability 没有任何文案时才看这里。
-            oos = tree.css_first('#outOfStock')
-            if oos is not None:
-                return "currently unavailable" in oos.text(separator=" ", strip=True).lower()
-            return False
+            return "currently unavailable" in full
         except Exception:
             return False
 
@@ -2669,17 +2653,6 @@ class AmazonParser:
         # 仅短页面（< 20KB）中出现才算封锁；正常商品页（50KB+）可能包含此邮箱
         if "api-services-support@amazon.com" in html_text and len(html_text) < 20000:
             return "[API封锁]"
-        # 质询页（checkpoint「Continue shopping」/ AWS WAF 壳页）。
-        # 采集主流程里它们在进解析器之前就被 AmazonSession.is_blocked 拦下了
-        # （那里还能看状态码、响应头、最终 URL）；这里只凭正文再兜一层，
-        # 给离线工具和「拿着一段 HTML 直接调解析器」的调用方用 ——
-        # 否则一张 280 KB、带完整导航栏的 checkpoint 页会被当成商品页解析，
-        # 产出一条标题为空、其余字段全是导航栏噪声的记录。
-        # 归到已有的 `[API封锁]`（非验证码类拦截）而不新增哨兵标题：
-        # 哨兵集合在服务端有两份镜像（common/slowhash.py、common/pgdb/relay.py），
-        # 新增一个值意味着混合版本期间服务端不认识它。
-        if _blockpage.detect_challenge(None, None, None, html_text):
-            return "[API封锁]"
         return None
 
     def _extract_page_asin(self, tree, html_text: str) -> Optional[str]:
@@ -3282,13 +3255,7 @@ class AmazonParser:
         try:
             texts = self._get_all_text(tree, '//div[@id="availability"]//text()')
             full = " ".join(texts).lower()
-            if "currently unavailable" in full:
-                return True
-            if full.strip():
-                return False
-            # 图书版式缺货页：见 _slx_check_unavailable 的说明（两条引擎同一规则）。
-            oos = self._get_all_text(tree, '//*[@id="outOfStock"]//text()')
-            return "currently unavailable" in " ".join(oos).lower()
+            return "currently unavailable" in full
         except Exception:
             return False
 
