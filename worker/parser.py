@@ -1119,7 +1119,21 @@ class AmazonParser:
         try:
             nodes = tree.css('div#availability *')
             full = " ".join(n.text(strip=True) for n in nodes if n.text(strip=True)).lower()
-            return "currently unavailable" in full
+            if "currently unavailable" in full:
+                return True
+            if full.strip():
+                # #availability 有别的状态文案（In Stock / Only 1 left ...）⇒ 以它为准
+                return False
+            # 图书版式（div#dp.book）的缺货页**没有** #availability：
+            # 「Currently unavailable.」写在购买框的 #outOfStock 里
+            # （#buybox > #outOfStockBuyBox_feature_div > form#addToCart > #outOfStock）。
+            # 只读 #availability 时这类页面的价格/库存/品牌全是 N/A，被 engine 判成
+            # 「核心字段全部缺失」反复重试直到失败 —— 实际上它是一个确定的
+            # 「不可售」。仅在 #availability 没有任何文案时才看这里。
+            oos = tree.css_first('#outOfStock')
+            if oos is not None:
+                return "currently unavailable" in oos.text(separator=" ", strip=True).lower()
+            return False
         except Exception:
             return False
 
@@ -2653,6 +2667,11 @@ class AmazonParser:
         # 仅短页面（< 20KB）中出现才算封锁；正常商品页（50KB+）可能包含此邮箱
         if "api-services-support@amazon.com" in html_text and len(html_text) < 20000:
             return "[API封锁]"
+        # 质询页（checkpoint「Continue shopping」/ AWS WAF 壳页）**不在**这里判：
+        # 返回 `[API封锁]` 会让采集流程把它当「被封」处理（计入封锁率、立即
+        # 冷轮换），PR #27 这样做过，合并后采集速度大幅下降、已回退。
+        # 质询页照旧以「标题为空」进入原来的流程，由 engine 用
+        # AmazonSession.challenge_kind 给失败原因贴上正确的标签。
         return None
 
     def _extract_page_asin(self, tree, html_text: str) -> Optional[str]:
@@ -3255,7 +3274,13 @@ class AmazonParser:
         try:
             texts = self._get_all_text(tree, '//div[@id="availability"]//text()')
             full = " ".join(texts).lower()
-            return "currently unavailable" in full
+            if "currently unavailable" in full:
+                return True
+            if full.strip():
+                return False
+            # 图书版式缺货页：见 _slx_check_unavailable 的说明（两条引擎同一规则）。
+            oos = self._get_all_text(tree, '//*[@id="outOfStock"]//text()')
+            return "currently unavailable" in " ".join(oos).lower()
         except Exception:
             return False
 

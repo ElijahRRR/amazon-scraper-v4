@@ -18,8 +18,10 @@ from curl_cffi.requests import AsyncSession, Response
 
 from common import config
 from common.core.searchurl import build_search_url
+from worker import blockpage
 from worker.proxy import ProxyManager
 from worker.ziputil import zip_effective_in_html
+from worker.runstats import STATS
 
 # CAPTCHA 自动识别（可选依赖）
 try:
@@ -35,6 +37,9 @@ logger = logging.getLogger(__name__)
 # 带几次重试吸收该延迟，把本可成功的切换从误判里救回来。
 _ZIP_VERIFY_ATTEMPTS = 3         # 验证最大尝试次数
 _ZIP_VERIFY_RETRY_DELAY = 1.2    # 每次验证之间等待（秒）
+
+# 切邮编接口的路径（AmazonSession.ZIP_CHANGE_URL 的 path 部分）。
+_ZIP_CHANGE_PATH = "/gp/delivery/ajax/address-change.html"
 
 
 class AmazonSession:
@@ -62,6 +67,12 @@ class AmazonSession:
         self._init_lock = asyncio.Lock()
         self._request_count = 0
         self._last_url: Optional[str] = None
+        # 最近一次初始化 / 切邮编失败的原因（短文本，给失败明细用；成功后清空）。
+        # 以前 session 建不起来时任务只会被记成 `network` + 空详情，
+        # 分不清是代理不通、首页被质询还是邮编设不上。
+        # 只写不读：不参与任何判定。
+        self.last_init_error: str = ""
+        self.last_zip_error: str = ""
         # 智能指纹轮换：随机选择浏览器 profile（UA + impersonate + sec-ch-ua 三者匹配）
         profile = random.choice(config.BROWSER_PROFILES)
         self._impersonate = profile["impersonate"]
@@ -89,6 +100,11 @@ class AmazonSession:
                 return True
 
             for init_attempt in range(3):
+                # 这一次尝试走到了哪一步：只给运行指标用，不参与判定。
+                # 结果已经记进某个 init_try_* 之后置为 "counted"，免得后面
+                # close() / report_blocked() 万一抛异常时同一轮又被记成异常。
+                stage = "proxy"
+                STATS.inc("init_try")
                 try:
                     proxy = await self.proxy_manager.get_proxy()
 
@@ -105,19 +121,38 @@ class AmazonSession:
 
                     # 1. 访问首页获取初始 cookies
                     headers = self._build_headers()
+                    stage = "home"
                     resp = await self._session.get(
                         self.AMAZON_BASE,
                         headers=headers,
                     )
+                    stage = "home_done"
+                    STATS.home(resp.status_code, self.challenge_kind(resp))
 
+                    # 只有 >= 300 才算首页失败 —— **刻意保持原样，不要收紧**。
+                    #
+                    # AWS WAF 质询（HTTP 202）在这里照常放行，往下走邮编 POST。
+                    # 2026-12-17 试过把 202 / WAF 壳页也判成失败（PR #27），线上
+                    # 建 session 的成功率随即塌掉：首页被质询的比例很高时，几乎
+                    # 每次初始化都在这一步失败、sleep 3 秒重来，协程大部分时间在
+                    # 排队等 session，采集速度从每分钟几千条掉到几百条，只能回退
+                    # （#28）。照旧放行时 session 能建起来、采集正常 —— 原因没有
+                    # 完全查清，在查清之前不要改这条规则。
+                    # 202 出现得多不多，看运行指标里的「首页 202 占比」。
                     if resp.status_code >= 300:
-                        logger.warning(f"首页返回 {resp.status_code}，重试 ({init_attempt+1}/3)")
+                        self.last_init_error = f"首页 {self._diag(resp)}"
+                        logger.warning(f"首页返回 {self._diag(resp)}，重试 ({init_attempt+1}/3)")
+                        STATS.inc("init_try_home")
+                        stage = "counted"
                         await self._session.close()
                         self._session = None
                         await asyncio.sleep(3)
                         continue
+                    if resp.status_code != 200 and logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(f"首页 {self._diag(resp)}，按原规则继续设置邮编")
 
                     # 2. 设置邮编（带重试）
+                    stage = "zip"
                     zip_ok = False
                     for zip_attempt in range(3):
                         if await self._set_zip_code():
@@ -127,7 +162,10 @@ class AmazonSession:
                         await asyncio.sleep(1)
 
                     if not zip_ok:
+                        self.last_init_error = f"邮编设置失败: {self.last_zip_error or '未知'}"
                         logger.warning(f"⚠️ 邮编设置 3 次全失败，放弃当前代理 (初始化 {init_attempt+1}/3)")
+                        STATS.inc("init_try_zip")
+                        stage = "counted"
                         await self._session.close()
                         self._session = None
                         await self.proxy_manager.report_blocked()
@@ -135,9 +173,13 @@ class AmazonSession:
                         continue
 
                     # 3. 验证邮编是否生效
+                    stage = "verify"
                     verified = await self._verify_zip_code()
                     if not verified:
+                        self.last_init_error = f"邮编验证未通过: {self.last_zip_error or '未知'}"
                         logger.warning(f"⚠️ 邮编验证失败（页面未反映 {self.zip_code}），放弃当前代理 (初始化 {init_attempt+1}/3)")
+                        STATS.inc("init_try_verify")
+                        stage = "counted"
                         await self._session.close()
                         self._session = None
                         await self.proxy_manager.report_blocked()
@@ -145,10 +187,18 @@ class AmazonSession:
                         continue
 
                     self._initialized = True
+                    self.last_init_error = ""
+                    STATS.inc("init_try_ok")
+                    stage = "counted"
                     logger.info(f"✅ Session 初始化成功 (邮编: {self.zip_code})")
                     return True
 
                 except Exception as e:
+                    self.last_init_error = f"{type(e).__name__}: {str(e)[:120]}"
+                    if stage != "counted":
+                        STATS.inc("init_try_exc")
+                    if stage == "home":
+                        STATS.inc("home_exc")
                     logger.error(f"❌ Session 初始化失败 (尝试 {init_attempt+1}/3): {e}")
                     if self._session:
                         await self._session.close()
@@ -162,6 +212,7 @@ class AmazonSession:
 
     async def _set_zip_code(self) -> bool:
         """通过 POST 请求设置配送邮编"""
+        posted = False
         try:
             if self._session is None:
                 return False
@@ -193,34 +244,59 @@ class AmazonSession:
                 "actionSource": "glow",
             }
 
-            resp = await self._session.post(
-                self.ZIP_CHANGE_URL,
-                headers=headers,
-                data=data,
-            )
+            STATS.inc("zip_post")
+            posted = True
+            t_post = time.monotonic()
+            try:
+                resp = await self._session.post(
+                    self.ZIP_CHANGE_URL,
+                    headers=headers,
+                    data=data,
+                )
+            finally:
+                STATS.inc("zip_secs", time.monotonic() - t_post)
 
             if resp.status_code == 200:
+                # 判定规则**刻意保持原样**：200 但正文不是 JSON（含空正文）也算成功。
+                # PR #27 曾把它改判为失败，线上建 session 的成功率随即塌掉
+                # （见 initialize 里首页那段注释），已回退。邮编到底有没有生效，
+                # 由随后的验证 GET（初始化时）或商品页的 glow 挂件（on_fetch）兜底。
+                # 这种回应出现得多不多，看运行指标里的「邮编POST 非JSON」。
                 try:
                     result = resp.json()
                     if result.get("isValidAddress") == 1:
+                        STATS.inc("zip_ok_json")
+                        self.last_zip_error = ""
                         logger.info(f"📍 邮编设置成功: {self.zip_code}")
                         return True
                     else:
+                        STATS.inc("zip_rejected")
+                        self.last_zip_error = "POST 200 isValidAddress!=1"
                         logger.warning(f"📍 邮编设置响应: {result}")
                         return False
                 except Exception:
-                    logger.info(f"📍 邮编设置请求已发送 (200)")
+                    STATS.inc("zip_ok_nonjson")
+                    self.last_zip_error = ""
+                    logger.info(f"📍 邮编设置请求已发送 (200，正文不是 JSON：{self._diag(resp, _ZIP_CHANGE_PATH)})")
                     return True
             else:
-                logger.warning(f"📍 邮编设置返回 {resp.status_code}")
+                STATS.inc("zip_non200")
+                # 诊断文本里不重复写接口自己的路径；写出来的 path 表示 POST 被带去了别处。
+                diag = self._diag(resp, _ZIP_CHANGE_PATH)
+                self.last_zip_error = f"POST {diag}"
+                logger.warning(f"📍 邮编设置返回 {diag}")
                 return False
 
         except Exception as e:
+            if posted:
+                STATS.inc("zip_exc")
+            self.last_zip_error = f"POST {type(e).__name__}: {str(e)[:120]}"
             logger.error(f"📍 邮编设置异常: {e}")
             return False
 
     async def _verify_zip_code(self, timeout: float = 8.0) -> bool:
         """验证邮编是否实际生效（用较短超时，避免验证 GET 空耗到 20s）"""
+        STATS.inc("vfy_total")
         try:
             headers = self._build_headers(referer="https://www.amazon.com/")
             resp = await self._session.get(
@@ -229,21 +305,33 @@ class AmazonSession:
                 timeout=timeout,
             )
             if resp.status_code != 200:
+                STATS.inc("vfy_non200")
+                if resp.status_code == 202:
+                    STATS.inc("vfy_202")
+                self.last_zip_error = f"验证页 {self._diag(resp)}"
+                logger.warning(f"📍 邮编验证页不可用: {self._diag(resp)}")
                 return False
 
             # 复用与 Tier 2a on_fetch 相同的判定逻辑（单一事实源），
             # 仅在此处补充首页语境下的日志。
             eff = zip_effective_in_html(self.zip_code, resp.text)
             if eff is True:
+                STATS.inc("vfy_pass")
+                self.last_zip_error = ""
                 logger.info(f"📍 邮编验证通过: {self.zip_code}")
                 return True
             if eff is False:
+                STATS.inc("vfy_mismatch")
+                self.last_zip_error = f"验证页显示的不是 {self.zip_code}"
                 logger.warning(f"📍 邮编验证不匹配/非美国区: 期望 {self.zip_code}")
                 return False
+            STATS.inc("vfy_nowidget")
             logger.info(f"📍 邮编验证: 未找到 location widget，但无异常货币标识")
             return True
 
         except Exception as e:
+            STATS.inc("vfy_exc")
+            self.last_zip_error = f"验证 {type(e).__name__}: {str(e)[:120]}"
             logger.error(f"📍 邮编验证异常: {e}")
             return False
 
@@ -289,12 +377,17 @@ class AmazonSession:
                     await asyncio.sleep(_ZIP_VERIFY_RETRY_DELAY)
             if not ok:
                 logger.warning(f"📍 切换邮编未通过验证（{_ZIP_VERIFY_ATTEMPTS} 次）: {old_zip} → {new_zip}，已回滚")
-                # 尽力把邮编改回去（best-effort）
+                # 尽力把邮编改回去（best-effort）。回滚用的也是 _set_zip_code，
+                # 它会改写 last_zip_error —— 回滚成功就清空、回滚失败就换成回滚
+                # 那次 POST 的回应。两种都不是「这次切换为什么失败」的答案
+                # （答案是验证没通过），所以先存下来，回滚完再放回去。
+                why = self.last_zip_error or "验证未通过"
                 self.zip_code = old_zip
                 try:
                     await self._set_zip_code()
                 except Exception:
                     pass
+                self.last_zip_error = why
                 return False
         logger.info(f"📍 邮编切换成功: {old_zip} → {new_zip}")
         return True
@@ -480,8 +573,47 @@ class AmazonSession:
             return True
         return False
 
+    def challenge_kind(self, response: Response) -> Optional[str]:
+        """响应是否为 Amazon 质询页（checkpoint「Continue shopping」/ AWS WAF）。
+
+        是则返回类型标签（``blockpage.CHECKPOINT`` / ``WAF`` / ``HTTP_202``），
+        否则返回 None。判定规则只有一份，在 ``worker/blockpage.py``。
+
+        **只用于失败原因的标签和运行指标，不参与任何判定**：采集流程里质询页
+        照旧走它原来的分支（商品页上是「标题为空」那条：记一次失败、
+        rotate_on_empty、本地重试），只是上报的 error_type / error_detail 说清楚
+        它是什么。PR #27 曾让 ``is_blocked`` 也认质询页（改走「被封」分支：
+        计入封锁率、立即冷轮换、不再本地重试），合并后采集速度大幅下降、已回退，
+        所以这里不要再接回 ``is_blocked``。
+
+        注意它也**不属于** ``is_captcha``：``is_captcha`` 为真会触发
+        ``solve_captcha``（图片 OCR），而这两种质询页没有图片可识别。
+        这里只识别，不尝试自动通过。
+
+        任何异常都吞掉返回 None（调用点在采集主流程里，不能因为贴标签出错而
+        改变流程）。
+        """
+        if response is None:
+            return None
+        try:
+            try:
+                text = response.text
+            except Exception:
+                text = ""
+            return blockpage.detect_challenge(
+                getattr(response, "status_code", None),
+                getattr(response, "url", "") or "",
+                getattr(response, "headers", None),
+                text,
+            )
+        except Exception:
+            return None
+
     def is_blocked(self, response: Response) -> bool:
-        """检测是否被 Amazon 封锁"""
+        """检测是否被 Amazon 封锁（403/503、验证码、API 封锁短页）。
+
+        质询页（checkpoint / WAF）**不在**这里 —— 见 ``challenge_kind`` 的说明。
+        """
         if response is None:
             return False
 
@@ -499,6 +631,71 @@ class AmazonSession:
             return True
 
         return False
+
+    def block_reason(self, response: Response) -> str:
+        """这个响应是**哪一种**拦截页的短标签；说不出来返回空串。
+
+        取值：``checkpoint`` / ``waf`` / ``http202`` / ``captcha`` / ``api_block``。
+        只用于失败明细和日志，不参与任何判定。
+
+        403/503 不贴 ``api_block``：状态码本身就是原因（调用方已经会写
+        ``HTTP 503``），而 Amazon 的 503 错误页正文里恰好也带着
+        api-services-support 那行注释 —— 不排除的话，每一个普通的 503 都会被
+        说成「API 封锁页」。质询页和验证码页不受此限（那是比状态码更具体的信息）。
+        """
+        if response is None:
+            return ""
+        try:
+            kind = self.challenge_kind(response)
+            if kind:
+                return kind
+            if self.is_captcha(response):
+                return "captcha"
+            if getattr(response, "status_code", None) in (403, 503):
+                return ""
+            text = response.text
+            if "api-services-support@amazon.com" in text and len(text) < 20000:
+                return "api_block"
+        except Exception:
+            pass
+        return ""
+
+    def describe_response(self, response: Response, expect_in_path: str = None) -> str:
+        """一个响应的一行诊断文本：``HTTP 200 checkpoint len=295324 path=/checkpoint/continue``。
+
+        格式只有一份，在 ``blockpage.describe_response``（那里说明了每一段的含义）。
+        ``expect_in_path``：本次请求本来该落在哪里，最终落在那里就不写 path。
+        以 ``/`` 开头的是整条路径，要相等才算（不分大小写、不计结尾的 ``/``）；
+        否则是路径片段（如 ASIN），含有即可。
+        任何属性缺失都不抛（测试桩、异常响应）。
+        """
+        if response is None:
+            return "无响应"
+        try:
+            body_len = len(response.content)
+        except Exception:
+            body_len = None
+        return blockpage.describe_response(
+            getattr(response, "status_code", None),
+            self.block_reason(response),
+            body_len,
+            getattr(response, "url", "") or "",
+            expect_in_path=expect_in_path,
+        )
+
+    def _diag(self, response: Response, expect_in_path: str = None) -> str:
+        """``describe_response`` 的绝不抛异常版本，给 session 内部的日志与失败原因用。
+
+        调用点都在初始化 / 切邮编的 try 块里：诊断文本自己出错时如果抛出去，
+        会被当成「这一步失败」而改变流程（多 sleep 一轮、换代理）。
+        """
+        try:
+            return self.describe_response(response, expect_in_path=expect_in_path)
+        except Exception:
+            try:
+                return f"HTTP {getattr(response, 'status_code', '?')}"
+            except Exception:
+                return "HTTP ?"
 
     async def solve_captcha(self, response: Response) -> bool:
         """

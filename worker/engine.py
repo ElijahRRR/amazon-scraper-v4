@@ -29,6 +29,7 @@ from common import config
 from common.core import error_types
 from common.core import searchurl
 from common.slowhash import SLOW_HASH_FIELDS
+from worker import blockpage
 from worker.proxy import get_proxy_manager
 from worker.session import AmazonSession
 from worker import parser as _parser_module
@@ -36,6 +37,7 @@ from worker.parser import AmazonParser as _ParserClass
 from worker.metrics import MetricsCollector
 from worker.adaptive import AdaptiveController, TokenBucket
 from worker.ziputil import zip_effective_in_html
+from worker.runstats import STATS, format_report
 
 # 日志配置
 logging.basicConfig(
@@ -182,6 +184,64 @@ def resolve_parse_engine(value):
     return None
 
 
+#: error_detail 的长度上限。明细是给人看的一行字，不是日志；
+#: 异常文本、URL 路径都可能很长，统一在这里截断。
+_DETAIL_MAX = 300
+
+#: 卖家列表页与搜索页的路径（``/s?me=…`` / ``/s?k=…``）。
+_LISTING_PATH = "/s"
+
+#: worker 关停途中建 session 被打断时记下的「原因」。
+_SHUTTING_DOWN = "worker 正在关停"
+
+
+def _clip_detail(text: str) -> str:
+    text = str(text or "")
+    return text if len(text) <= _DETAIL_MAX else text[:_DETAIL_MAX - 1] + "…"
+
+
+def _response_diag(session, resp, resp_bytes: int = None,
+                   expect_in_path: str = None) -> str:
+    """一个响应的一行诊断文本，恒以 ``HTTP <状态码>`` 开头（格式见
+    ``blockpage.describe_response``）。
+
+        HTTP 200 checkpoint len=295324 path=/checkpoint/continue
+        HTTP 202 waf len=2007
+        HTTP 200 len=1843201
+
+    ``expect_in_path``：本次请求本来该落在哪 —— 商品页传 ASIN，列表页传
+    ``_LISTING_PATH``。落在那里 ⇒ 没被带去别处 ⇒ 不写 path。
+
+    对 session / resp 的每个属性都容错：这段代码只服务于失败明细，不能因为它
+    自己抛异常而把一次本该如实上报的失败变成 NETWORK（_process_task 的
+    ``except Exception`` 会那样记）。
+    """
+    try:
+        reason = session.block_reason(resp)
+    except Exception:
+        reason = ""
+    if resp_bytes is None:
+        try:
+            resp_bytes = len(resp.content)
+        except Exception:
+            resp_bytes = None
+    try:
+        return _clip_detail(blockpage.describe_response(
+            getattr(resp, "status_code", None), reason, resp_bytes,
+            getattr(resp, "url", "") or "", expect_in_path=expect_in_path))
+    except Exception:
+        return f"HTTP {getattr(resp, 'status_code', '?')}"
+
+
+def _challenge_of(session, resp):
+    """``session.challenge_kind(resp)`` 的绝不抛异常版本（贴标签用，不能改变流程）。"""
+    try:
+        fn = getattr(session, "challenge_kind", None)
+        return fn(resp) if fn is not None else None
+    except Exception:
+        return None
+
+
 class SessionSlot:
     """一个采集协程私有的 Amazon session + 轮换状态。
 
@@ -197,7 +257,8 @@ class SessionSlot:
     一个 slot 轮换只影响它自己，其它 slot 继续采集（故不再需要全局热备 hot-swap）。
     """
     __slots__ = ("_w", "session", "_success_since_rotate", "_empty_title_count",
-                 "_last_rotate_time", "_grace_until", "_restart_epoch")
+                 "_last_rotate_time", "_grace_until", "_restart_epoch",
+                 "last_init_error")
 
     def __init__(self, worker):
         self._w = worker
@@ -207,6 +268,8 @@ class SessionSlot:
         self._last_rotate_time = 0.0
         self._grace_until = 0.0
         self._restart_epoch = worker._restart_epoch
+        # 最近一次建 session 失败的原因（成功后清空）。只给失败明细用。
+        self.last_init_error = ""
 
     async def ensure_ready(self) -> bool:
         """确保 slot 有可用 session；软重启 epoch 变化时强制重建。"""
@@ -216,10 +279,20 @@ class SessionSlot:
         if self.session is not None and self.session.is_ready():
             return True
         await self._close()
-        self.session = await self._w._create_session_with_retry(delay=3)
+        STATS.building += 1          # 运行指标：此刻在建 session 的协程数（只计数）
+        try:
+            self.session = await self._w._create_session_with_retry(delay=3)
+        finally:
+            STATS.building -= 1
         self._success_since_rotate = 0
         self._empty_title_count = 0
-        return self.session is not None and self.session.is_ready()
+        ok = self.session is not None and self.session.is_ready()
+        # 多个 slot 并发建 session 时，worker 上记的是「最近一次」而非「本 slot
+        # 那一次」的失败原因 —— 成波的失败高度同质（都是首页被质询 / 都是邮编
+        # 设不上），写失败明细足够；它不参与任何判定。
+        self.last_init_error = "" if ok else (
+            getattr(self._w, "_last_session_init_error", "") or "")
+        return ok
 
     async def ensure_zip(self, target_zip: str) -> bool:
         """把本 slot 的 session 切到目标邮编（无 drain）。返回是否成功。
@@ -233,7 +306,16 @@ class SessionSlot:
         if self.session.zip_code == target_zip:
             return True
         verify = getattr(config, "ZIP_VERIFY_MODE", "standalone") != "on_fetch"
-        return await self.session.change_zip_code(target_zip, verify=verify)
+        # 运行指标：采集中途切邮编的次数、成败、耗时（只计数）
+        STATS.inc("zsw_total")
+        t0 = time.monotonic()
+        ok = False
+        try:
+            ok = await self.session.change_zip_code(target_zip, verify=verify)
+        finally:
+            STATS.inc("zsw_secs", time.monotonic() - t0)
+            STATS.inc("zsw_ok" if ok else "zsw_fail")
+        return ok
 
     async def repost_zip(self, target_zip: str) -> bool:
         """on_fetch 邮编未生效时：在同一 session 上重发一次邮编 POST（不冷轮换）。
@@ -262,7 +344,11 @@ class SessionSlot:
             await self._w.proxy_manager.report_blocked()
         except Exception:
             pass
-        self.session = await self._w._create_session_with_retry(delay=1)
+        STATS.building += 1          # 运行指标：此刻在建 session 的协程数（只计数）
+        try:
+            self.session = await self._w._create_session_with_retry(delay=1)
+        finally:
+            STATS.building -= 1
         self._success_since_rotate = 0
         self._empty_title_count = 0
         self._last_rotate_time = time.monotonic()
@@ -382,6 +468,9 @@ class Worker:
         self._session_init_sem = asyncio.Semaphore(
             getattr(config, "SESSION_INIT_CONCURRENCY", 3)
         )
+        # 存活的采集协程各自的 SessionSlot（_worker_loop 进出时增删）。
+        # 只给运行指标数「此刻有几个 slot 手里有可用 session」，不参与任何判定。
+        self._slots = set()
 
         # Worker 协程管理
         self._worker_tasks: List[asyncio.Task] = []
@@ -419,10 +508,14 @@ class Worker:
         # unknown 占比高 → 商品页不稳定暴露邮编 → on_fetch 不安全，应弃用或换信号。
         self._zip_onfetch = {"match": 0, "mismatch": 0, "unknown": 0}
 
+        # 最近一次 session 初始化失败的原因（见 _create_session_with_retry）
+        self._last_session_init_error = ""
         # 降级页样本采集（排查用，默认关，见 config.DUMP_DEGRADED_HTML）
         self._dump_degraded = getattr(config, "DUMP_DEGRADED_HTML", False)
         self._degraded_dump_max = getattr(config, "DEGRADED_DUMP_MAX", 300)
         self._degraded_dump_count = 0
+        # 已存过「解析不出来的页面」的 (ASIN, 邮编)，见 _dump_degraded_html
+        self._unparsed_dump_seen = set()
         self._degraded_dump_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "degraded_dump")
 
@@ -719,6 +812,7 @@ class Worker:
 
         # 本协程私有的 SessionSlot：独立 session + 轮换状态，无共享、切邮编无需 drain。
         slot = SessionSlot(self)
+        self._slots.add(slot)   # 只给运行指标数「有效会话」用
         try:
             while self._running:
                 try:
@@ -777,6 +871,7 @@ class Worker:
                     # 由 Server 端超时回收机制自动重置为 pending 重新分发
                     await asyncio.sleep(1)
         finally:
+            self._slots.discard(slot)
             await slot.close()
 
     # ═══════════════════════════════════════════════
@@ -918,24 +1013,62 @@ class Worker:
         → 429 → 初始化失败 → 更多轮换的死亡螺旋。用 _session_init_sem 把并发初始化
         数量压到小常量，平滑 CONNECT 突发（稳态下 session 复用、初始化很少发生，
         此闸门几乎无副作用）。"""
+        # 每一条返回 None 的路都要留下原因（SessionSlot.ensure_ready 紧接着读它）：
+        # 否则读到的是上一次失败留下的、可能几小时前的旧原因。
         for attempt in range(max_attempts):
             if self._shutdown_event.is_set():
+                self._last_session_init_error = _SHUTTING_DOWN
                 return None
-            async with self._session_init_sem:
-                if self._shutdown_event.is_set():
-                    return None
-                session = AmazonSession(self.proxy_manager, self.zip_code)
-                if await session.initialize():
-                    return session
-                logger.warning(f"⚠️ Session 初始化失败 (尝试 {attempt+1}/{max_attempts})")
-                await session.close()
+            # 运行指标（只计数）：此刻有多少协程在闸门外排队、多少正在初始化，
+            # 排队多久、初始化多久、成没成。try/finally 只为让计数在任何退出路径上
+            # 都配平，不改变流程。
+            STATS.init_waiting += 1
+            queued = True
+            t_gate = time.monotonic()
+            try:
+                async with self._session_init_sem:
+                    STATS.init_waiting -= 1
+                    queued = False
+                    STATS.inc("init_gate_waits")
+                    STATS.inc("init_gate_secs", time.monotonic() - t_gate)
+                    if self._shutdown_event.is_set():
+                        self._last_session_init_error = _SHUTTING_DOWN
+                        return None
+                    session = AmazonSession(self.proxy_manager, self.zip_code)
+                    STATS.init_running += 1
+                    t_init = time.monotonic()
+                    ok = False
+                    try:
+                        ok = await session.initialize()
+                    finally:
+                        STATS.init_running -= 1
+                        STATS.inc("init_calls")
+                        STATS.inc("init_secs", time.monotonic() - t_init)
+                        STATS.inc("init_ok" if ok else "init_fail")
+                    if ok:
+                        return session
+                    # 失败的 session 马上就被丢弃，原因得在这里接住，
+                    # 否则任务明细里只剩一句没头没尾的「session 未就绪」。
+                    self._last_session_init_error = (
+                        getattr(session, "last_init_error", "") or "初始化失败")
+                    logger.warning(
+                        f"⚠️ Session 初始化失败 (尝试 {attempt+1}/{max_attempts}): "
+                        f"{self._last_session_init_error}")
+                    await session.close()
+            finally:
+                if queued:
+                    STATS.init_waiting -= 1
             if attempt < max_attempts - 1:
                 # 等待重试间隔时也响应 shutdown，避免关停时再卡 5-15s
+                t_backoff = time.monotonic()
                 try:
                     await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay)
+                    self._last_session_init_error = _SHUTTING_DOWN
                     return None  # shutdown 触发
                 except asyncio.TimeoutError:
                     pass  # 正常等待结束，继续下一次尝试
+                finally:
+                    STATS.inc("init_backoff_secs", time.monotonic() - t_backoff)
         return None
 
     async def _init_session(self):
@@ -1046,6 +1179,7 @@ class Worker:
 
                 # 收集本地 metrics 快照
                 snap = self._metrics.snapshot()
+                run = self._run_report()
                 payload = {
                     "worker_id": self.worker_id,
                     "enable_screenshot": self._enable_screenshot,
@@ -1064,6 +1198,10 @@ class Worker:
                         "stale": self._stats.get("stale", 0),
                     },
                 }
+                if run is not None:
+                    # 嵌套成一个键：旧版 server 把 metrics 整个存下、只读自己认识的键，
+                    # 多一个 run 不影响它（配额只看 success_rate / block_rate）。
+                    payload["metrics"]["run"] = run
 
                 # 优先使用新的综合同步端点
                 s = None
@@ -1158,6 +1296,31 @@ class Worker:
                 break
             except Exception as e:
                 logger.debug(f"⚙️ 设置同步异常: {e}")
+
+    def _run_report(self) -> Optional[dict]:
+        """运行指标（worker/runstats.py）：打三行日志，返回要随心跳上报的那部分。
+
+        每次同步（30 秒）调一次。任何异常都吞掉返回 None —— 指标出错不能影响心跳。
+        """
+        try:
+            slots = list(self._slots)
+            ready = 0
+            for sl in slots:
+                sess = sl.session
+                if sess is not None and sess.is_ready():
+                    ready += 1
+            rep = STATS.report(gauges={
+                "slots": len(slots),
+                "slots_ready": ready,
+                "concurrency": self._controller.current_concurrency,
+                "inflight": self._metrics.inflight,
+            })
+            for line in format_report(rep):
+                logger.info(line)
+            return {k: rep[k] for k in ("win_s", "rate", "pct", "avg", "occ", "gauge")}
+        except Exception as e:
+            logger.debug(f"运行指标异常（不影响采集）: {type(e).__name__}: {e}")
+            return None
 
     def _calc_recv_speed(self) -> int:
         """计算 per-request 带宽限速（bytes/s），0 = 不限。"""
@@ -1273,21 +1436,58 @@ class Worker:
             if offer.get('seller_id'):
                 r["seller_id"] = offer['seller_id']
 
-    async def _dump_degraded_html(self, asin: str, zip_code: str, html: str):
+    def _not_ready_failure(self, slot, prev_type: str, prev_detail: str):
+        """session 没建起来时，这次失败该怎么记 → ``(error_type, error_detail, 原因)``。
+
+        以前商品任务这条路不改失败原因，三次都没建起来的任务最后以初始值
+        `network` + 空详情收场 —— 看起来像网络抖动，实际多半是首页被质询或邮编
+        设不上。如实标成 session 未就绪，并带上建 session 时记下的原因。
+
+        例外：worker 关停途中建不了 session，那不是这个任务的失败原因。
+        前面的尝试已经留下了真实的失败（标题为空 / 被封 …）就原样保留，
+        不拿「正在关停」去盖。商品任务和两种发现任务共用这一条规则。
+        """
+        why = _clip_detail(getattr(slot, "last_init_error", "") or "session 初始化失败")
+        if prev_detail and self._shutdown_event.is_set():
+            return prev_type, prev_detail, why
+        return error_types.SESSION_NOT_READY, why, why
+
+    async def _dump_degraded_html(self, asin: str, zip_code: str, html: str,
+                                  kind: str = ""):
         """把疑似降级页的原始 HTML 存到独立目录（截图流程不碰它），供离线排查。
 
         默认关（DUMP_DEGRADED_HTML=1 开启），带数量上限防塞满盘。任何异常都吞掉，
         绝不影响采集主流程。
+
+        存三种页面，共用同一个上限，靠文件名后缀区分：
+
+          （无后缀）   可售但没有配送区，重采用尽后仍如此（最初的用途）
+          ``_notitle`` 解析不出标题，且不是任何已知的拦截页
+          ``_nocore``  有标题，但价格 / 库存 / 品牌全部缺失
+
+        后两种，同一个 ASIN + 邮编在本进程内只存第一张：一个任务本地重试 3 次，
+        失败后 server 还会把它重新派回来几轮，拿到的多半是同一种页面，
+        全存只会更快把上限占满。（无后缀的那种不去重，行为与以前一致。）
         """
         if not self._dump_degraded or not html:
             return
         if self._degraded_dump_count >= self._degraded_dump_max:
             return
+        seen_key = None
+        if kind:
+            seen_key = (asin, zip_code or "")
+            if seen_key in self._unparsed_dump_seen:
+                return
+            # 先占位再写文件（写文件会让出协程，同一个键的另一个协程这时进来
+            # 就该看到「已经有人在存了」），写失败了再撤掉。
+            # 集合里最后留下的只有写成功的，不多于已存的张数。
+            self._unparsed_dump_seen.add(seen_key)
         try:
             os.makedirs(self._degraded_dump_dir, exist_ok=True)
             ts = time.strftime("%Y%m%d_%H%M%S")
             n = self._degraded_dump_count
-            fname = f"{asin}_{zip_code or 'na'}_{ts}_{n}.html"
+            suffix = f"_{kind}" if kind else ""
+            fname = f"{asin}_{zip_code or 'na'}_{ts}_{n}{suffix}.html"
             path = os.path.join(self._degraded_dump_dir, fname)
             async with aiofiles.open(path, "w", encoding="utf-8") as f:
                 await f.write(html)
@@ -1297,6 +1497,8 @@ class Worker:
             elif self._degraded_dump_count == self._degraded_dump_max:
                 logger.info(f"🗂️ 降级页样本已达上限 {self._degraded_dump_max}，停止 dump")
         except Exception as e:
+            if seen_key is not None:
+                self._unparsed_dump_seen.discard(seen_key)
             logger.debug(f"降级页 dump 失败 {asin}: {e}")
 
     # ═══════════════════════════════════════════════
@@ -1413,7 +1615,11 @@ class Worker:
                 # === Session 获取（本协程私有 slot，独立 session）===
                 if not await slot.ensure_ready():
                     attempt += 1
-                    logger.warning(f"ASIN {asin} session 未就绪 (尝试 {attempt}/{max_retries})")
+                    STATS.inc("dp_notready")
+                    last_error_type, last_error_detail, _why = self._not_ready_failure(
+                        slot, last_error_type, last_error_detail)
+                    logger.warning(
+                        f"ASIN {asin} session 未就绪 (尝试 {attempt}/{max_retries}): {_why}")
                     await asyncio.sleep(2)
                     continue
                 session = slot.session
@@ -1424,7 +1630,12 @@ class Worker:
                 if not await slot.ensure_zip(target_zip):
                     # 切换失败：跳过此任务，由 server 超时回收重试（其他协程/其他 session）
                     last_error_type = error_types.ZIP_SWITCH_FAILED
+                    # 前缀 `current=X target=Y` 保持原样（前端按它做模式匹配）；
+                    # 后面追加切换失败的具体原因（POST 返回了什么）。
                     last_error_detail = f"current={session.zip_code} target={target_zip}"
+                    _zip_err = getattr(session, "last_zip_error", "")
+                    if _zip_err:
+                        last_error_detail = _clip_detail(f"{last_error_detail} | {_zip_err}")
                     attempt = max_retries  # 直接放弃，避免本地卡死
                     break
 
@@ -1433,30 +1644,42 @@ class Worker:
                 if self._rate_limiter:
                     await self._rate_limiter.acquire()
                 t_token_wait = time.time() - t_token_start
+                STATS.inc("dp_token_secs", max(0.0, t_token_wait))   # time.time() 差值，防时钟回拨
 
                 # 发起请求（信号量仅包裹 HTTP 请求，响应处理不占槽位）
                 t_sem_start = time.time()
                 await self._controller.acquire()
                 t_sem_wait = time.time() - t_sem_start
+                STATS.inc("dp_sem_secs", max(0.0, t_sem_wait))
                 await self._apply_jitter()
                 recv_speed = self._calc_recv_speed()
                 req_start = time.time()
+                STATS.inc("dp_req")
                 try:
                     resp = await session.fetch_product_page(asin, max_recv_speed=recv_speed)
                     resp_bytes = len(resp.content) if resp and hasattr(resp, 'content') else 0
                 finally:
                     req_elapsed = time.time() - req_start
                     self._controller.release()
+                STATS.inc("dp_http_secs", max(0.0, req_elapsed))
 
                 # 请求失败（超时/网络异常）→ 不换 IP，等待后重试
                 if resp is None:
                     self._controller.record_result(req_elapsed, False, False, 0)
+                    STATS.inc("dp_none")
                     attempt += 1
+                    # 这条路以前不写 last_error_*：靠的是初始值恰好是 NETWORK。
+                    # 现在上面的「session 未就绪」会改写它，这里必须自己说清楚，
+                    # 否则「第 1 次 session 没建起来、后两次超时」会被记成
+                    # session_not_ready。
+                    last_error_type = error_types.NETWORK
+                    last_error_detail = "请求无响应（超时 / 网络异常 / 响应体过短）"
                     logger.warning(f"ASIN {asin} 请求超时 (尝试 {attempt}/{max_retries})")
                     await asyncio.sleep(2)
                     continue
 
-                # 真正被封（403/503/验证码）
+                # 真正被封（403/503/验证码/API 封锁短页）。
+                # 质询页（checkpoint / WAF）**不**走这里，见下面「标题为空」分支。
                 if session.is_blocked(resp):
                     # CAPTCHA 自动解决：如果是验证码页面，先尝试 OCR 解决
                     if session.is_captcha(resp):
@@ -1467,11 +1690,17 @@ class Worker:
                             continue
 
                     self._controller.record_result(req_elapsed, False, True, resp_bytes)
+                    STATS.inc("dp_blocked")
                     attempt += 1
                     self._stats["blocked"] += 1
                     last_error_type = error_types.BLOCKED
-                    last_error_detail = f"HTTP {resp.status_code}"
-                    logger.warning(f"ASIN {asin} 被封 HTTP {resp.status_code} (尝试 {attempt}/{max_retries})")
+                    # 明细仍以 `HTTP <状态码>` 开头（与旧格式兼容），后面追加
+                    # 拦截类型、正文长度、被重定向到的路径：
+                    #   HTTP 200 checkpoint len=295324 path=/checkpoint/continue
+                    #   HTTP 202 waf len=2007
+                    #   HTTP 503 len=2671
+                    last_error_detail = _response_diag(session, resp, resp_bytes, expect_in_path=asin)
+                    logger.warning(f"ASIN {asin} 被封 {last_error_detail} (尝试 {attempt}/{max_retries})")
                     await slot.rotate(reason="被封锁")
                     await self._submit_result(
                         task_id, None, success=False,
@@ -1519,6 +1748,7 @@ class Worker:
                     self._stats["success"] += 1
                     self._stats["not_found"] = self._stats.get("not_found", 0) + 1
                     self._stats["total"] += 1
+                    STATS.inc("dp_ok")
                     return (True, False, resp_bytes)
 
                 # 解析页面
@@ -1545,6 +1775,7 @@ class Worker:
                             continue  # 不增加 attempt，直接重试
 
                     self._controller.record_result(req_elapsed, False, True, resp_bytes)
+                    STATS.inc("dp_blocked")
                     attempt += 1
                     self._stats["blocked"] += 1
                     last_error_type = error_types.CAPTCHA
@@ -1555,6 +1786,7 @@ class Worker:
 
                 if title == "[API封锁]":
                     self._controller.record_result(req_elapsed, False, True, resp_bytes)
+                    STATS.inc("dp_blocked")
                     attempt += 1
                     self._stats["blocked"] += 1
                     last_error_type = error_types.BLOCKED
@@ -1576,9 +1808,30 @@ class Worker:
                 if not title or title == "N/A":
                     self._controller.record_result(req_elapsed, False, False, resp_bytes)
                     attempt += 1
-                    last_error_type = error_types.PARSE_ERROR
-                    last_error_detail = "标题为空"
-                    logger.warning(f"ASIN {asin} 标题为空 (尝试 {attempt}/{max_retries})")
+                    # 处理流程（上面这次失败记录、下面的 rotate_on_empty、本地重试）
+                    # 对所有「标题为空」的页面一视同仁 —— **包括** Amazon 的质询页
+                    # （checkpoint「Continue shopping」、AWS WAF 202 壳页）。
+                    # 下面只决定上报什么：认得出是质询页就如实报成 blocked，
+                    # 否则仍是 parse_error。
+                    #
+                    # 不要把质询页挪去上面的「被封」分支：PR #27 那样做过（计入封锁率、
+                    # 立即冷轮换、不本地重试），合并后采集速度大幅下降，已回退（#28）。
+                    #
+                    # 明细带上状态码、正文长度、最终路径：
+                    #   HTTP 200 checkpoint len=295324 path=/checkpoint/continue
+                    #   标题为空 (HTTP 200 len=1843201)
+                    # 下次再出现不认识的页面时，从失败明细就能看出拿到的大概是什么。
+                    _diag = _response_diag(session, resp, resp_bytes, expect_in_path=asin)
+                    if _challenge_of(session, resp):
+                        STATS.inc("dp_challenge")
+                        last_error_type = error_types.BLOCKED
+                        last_error_detail = _diag
+                        logger.warning(f"ASIN {asin} 质询页 {_diag} (尝试 {attempt}/{max_retries})")
+                    else:
+                        last_error_type = error_types.PARSE_ERROR
+                        last_error_detail = f"标题为空 ({_diag})"
+                        logger.warning(f"ASIN {asin} {last_error_detail} (尝试 {attempt}/{max_retries})")
+                        await self._dump_degraded_html(asin, zip_code, resp.text, kind="notitle")
                     await slot.rotate_on_empty(asin, reason="标题为空")
                     continue
 
@@ -1631,8 +1884,11 @@ class Worker:
                     self._controller.record_result(req_elapsed, False, False, resp_bytes)
                     attempt += 1
                     last_error_type = error_types.PARSE_ERROR
-                    last_error_detail = "解析不完整（核心字段全部缺失）"
+                    last_error_detail = (
+                        "解析不完整（核心字段全部缺失） "
+                        f"({_response_diag(session, resp, resp_bytes, expect_in_path=asin)})")
                     logger.warning(f"ASIN {asin} 核心字段全部缺失，疑似降级页面 (尝试 {attempt}/{max_retries})")
+                    await self._dump_degraded_html(asin, zip_code, resp.text, kind="nocore")
                     await slot.rotate_on_empty(asin, reason="核心字段缺失")
                     continue
 
@@ -1723,6 +1979,7 @@ class Worker:
                 await self._submit_result(task_id, result_data, success=True, batch_id=task.get("batch_id"), lease_epoch=lease_epoch)
                 self._stats["success"] += 1
                 self._stats["total"] += 1
+                STATS.inc("dp_ok")
 
                 title_short = result_data["title"][:40] if result_data["title"] else "N/A"
                 logger.info(f"OK {asin} | {title_short}... | {result_data['current_price']}")
@@ -1804,7 +2061,8 @@ class Worker:
                 if not await slot.ensure_ready():
                     attempt += 1
                     if attempt >= max_retries:
-                        last_error_type = error_types.SESSION_NOT_READY
+                        last_error_type, last_error_detail, _ = self._not_ready_failure(
+                            slot, last_error_type, last_error_detail)
                         break
                     await asyncio.sleep(2)
                     continue
@@ -1843,7 +2101,9 @@ class Worker:
                     attempt += 1
                     self._stats["blocked"] += 1
                     last_error_type = error_types.BLOCKED
-                    last_error_detail = f"page={page} HTTP {resp.status_code}"
+                    last_error_detail = (
+                        f"page={page} "
+                        f"{_response_diag(session, resp, resp_bytes, expect_in_path=_LISTING_PATH)}")
                     await slot.rotate(reason="卖家列表被封")
                     if attempt >= max_retries:
                         break
@@ -2036,7 +2296,8 @@ class Worker:
                 if not await slot.ensure_ready():
                     attempt += 1
                     if attempt >= max_retries:
-                        last_error_type = error_types.SESSION_NOT_READY
+                        last_error_type, last_error_detail, _ = self._not_ready_failure(
+                            slot, last_error_type, last_error_detail)
                         break
                     await asyncio.sleep(2)
                     continue
@@ -2076,7 +2337,9 @@ class Worker:
                     attempt += 1
                     self._stats["blocked"] += 1
                     last_error_type = error_types.BLOCKED
-                    last_error_detail = f"page={page} HTTP {resp.status_code}"
+                    last_error_detail = (
+                        f"page={page} "
+                        f"{_response_diag(session, resp, resp_bytes, expect_in_path=_LISTING_PATH)}")
                     await slot.rotate(reason="搜索页被封")
                     if attempt >= max_retries:
                         break
@@ -2316,6 +2579,7 @@ class Worker:
                     accepted = data.get("accepted", 0)
                     stale = data.get("stale", 0)
                     self._stats["accepted"] += accepted
+                    STATS.inc("stored", accepted)
                     self._stats["stale"] += stale
                     if stale > 0:
                         logger.debug(f"📊 批量提交: {accepted} accepted, {stale} stale")
@@ -2347,6 +2611,11 @@ class Worker:
                         self._stats["stale"] += 1
                     elif data.get("ok"):
                         self._stats["accepted"] += 1
+                        # 运行指标「入库」：这条回退路径的回执只有 ok（= accepted），
+                        # server 二次校验判失败的成功结果也是 ok=True，所以这里可能略
+                        # 多算；批量接口（常规路径）的 accepted 是精确的。
+                        if payload.get("success", True) is not False:
+                            STATS.inc("stored")
                 else:
                     logger.warning(f"逐条提交失败: task_id={payload.get('task_id')} HTTP {resp.status_code}")
             except Exception as e:

@@ -35,6 +35,7 @@
    `/api/workers/{worker_id}/restart` 的 POST 方法也不同。
 """
 
+import math
 import time
 
 from fastapi import APIRouter, Request
@@ -48,6 +49,54 @@ def _srv():
 
 
 router = APIRouter()
+
+#: worker 上报的运行指标块（metrics.run，结构见 worker/runstats.py 的 RunStats.report）
+#: 在 /api/workers 里转给页面。心跳接口不鉴权，所以**不原样转**，而是按白名单重建：
+#: 只留认识的几个分节，每节只留「短字符串键 → 有限的数字或 None」，键数有上限。
+#: 一个坏掉的 worker 送来 NaN / Infinity / 超深嵌套 / 怪字符，最多是它自己那块不显示，
+#: 不会让整个 /api/workers 序列化失败（那样看板上所有 worker 都会消失）。
+_RUN_SECTIONS = ("rate", "pct", "avg", "occ", "gauge")
+_RUN_MAX_KEYS = 120
+_RUN_MAX_KEY_LEN = 40
+
+
+def _finite_number(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None, False
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None, False
+    if not math.isfinite(f):
+        return None, False
+    return v, True
+
+
+def _sane_run(run):
+    try:
+        if not isinstance(run, dict):
+            return None
+        out = {}
+        win, ok = _finite_number(run.get("win_s"))
+        out["win_s"] = win if ok else None
+        for sec in _RUN_SECTIONS:
+            src = run.get(sec)
+            if not isinstance(src, dict):
+                continue
+            dst = {}
+            for k, v in list(src.items())[:_RUN_MAX_KEYS]:
+                if not isinstance(k, str) or not k.isascii() or len(k) > _RUN_MAX_KEY_LEN:
+                    continue
+                if v is None:
+                    dst[k] = None
+                    continue
+                num, ok = _finite_number(v)
+                if ok:
+                    dst[k] = num
+            out[sec] = dst
+        return out if "rate" in out else None
+    except Exception:
+        return None
 
 
 @router.get("/api/coordinator")
@@ -147,6 +196,9 @@ async def api_workers():
             "stale": metrics.get("stale", 0),
             "quota_concurrency": quota.get("max_concurrency"),
             "quota_qps": quota.get("max_qps"),
+            # 运行指标（建会话 / 首页 / 邮编 / 有效会话 / 每分钟请求与入库），
+            # 结构见 worker/runstats.py 的 RunStats.report。旧版 worker 不报，为 None。
+            "run": _sane_run(metrics.get("run")),
         })
     return {"workers": workers}
 
